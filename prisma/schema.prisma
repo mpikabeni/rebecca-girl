@@ -51,3 +51,8 @@ model Series {
   hour String @default("18:00")
   next Int    @default(1)
 }
+
+model BotPost {
+  key       String   @id
+  createdAt DateTime @default(now())
+}
