@@ -26,11 +26,19 @@ model Broadcast {
   messageIds  Json
   channelIds  Json
   caption     String?
+  captionEntities Json?
+  captionId   Int?
   scheduledAt DateTime?
   status      String   @default("PENDING")
   createdAt   DateTime @default(now())
   publishedAt DateTime?
   results     Json?
+}
+
+model Access {
+  id      String   @id
+  name    String?
+  addedAt DateTime @default(now())
 }
 
 // Conservé pour éviter de supprimer les données de l'ancien planning Rebecca.
