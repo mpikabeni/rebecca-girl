@@ -54,12 +54,18 @@ const exitChat = () => keyboard([btn('🚪 Quitter la discussion', 'home', 'dang
 
 async function askMistral(contents) {
   const messages = [{ role: 'system', content: PERSONA }, ...contents.map((c) => ({ role: c.role === 'model' ? 'assistant' : 'user', content: c.parts.map((p) => p.text).join('') }))];
-  const res = await fetch('https://api.mistral.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${MISTRAL_API_KEY}` },
-    body: JSON.stringify({ model: MISTRAL_MODEL, messages }),
-    signal: AbortSignal.timeout(45000),
-  });
+  let res;
+  // Limite atteinte (429) : on attend puis on réessaie.
+  for (let attempt = 0; ; attempt++) {
+    res = await fetch('https://api.mistral.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${MISTRAL_API_KEY}` },
+      body: JSON.stringify({ model: MISTRAL_MODEL, messages }),
+      signal: AbortSignal.timeout(45000),
+    });
+    if (res.status !== 429 || attempt >= 3) break;
+    await sleep((Number(res.headers?.get('retry-after')) || 2 ** (attempt + 1)) * 1000);
+  }
   const data = await res.json();
   if (!res.ok) throw new Error(`${res.status} ${data.message || data.detail || ''}`);
   const answer = data.choices?.[0]?.message?.content?.trim();
