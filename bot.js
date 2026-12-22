@@ -10,6 +10,14 @@ if (!RENDER_EXTERNAL_URL) throw new Error('RENDER_EXTERNAL_URL est manquant.');
 
 const db = new PrismaClient();
 const bot = new Bot(BOT_TOKEN);
+// Design : tous les messages du bot en gras. Les contenus diffusés (avec « entities ») restent intacts.
+const escapeHtml = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+bot.api.config.use((prev, method, payload, signal) => {
+  if ((method === 'sendMessage' || method === 'editMessageText') && !('entities' in payload)) {
+    payload = { ...payload, text: `<b>${escapeHtml(payload.text)}</b>`, parse_mode: 'HTML' };
+  }
+  return prev(method, payload, signal);
+});
 let ownerId = ENV_OWNER_ID || null;
 const drafts = new Map();
 const PAGE_SIZE = 8;
@@ -20,7 +28,7 @@ const guests = new Set(); // utilisateurs autorisés par le propriétaire
 const running = new Set(); // diffusions en cours
 const owner = (ctx) => Boolean(ownerId) && String(ctx.from?.id) === String(ownerId);
 const allowed = (ctx) => owner(ctx) || guests.has(String(ctx.from?.id));
-const scope = (ctx) => (owner(ctx) ? {} : { ownerId: String(ctx.from.id) }); // un invité ne voit que ses diffusions
+const scope = (ctx) => ({ ownerId: String(ctx.from.id) }); // chaque compte ne voit que ses diffusions
 // Les messages sans légende possible (texte, vidéo ronde) sont ignorés pour placer la légende commune.
 const captionable = (m) => Boolean(m.video || m.document || m.photo || m.audio || m.animation || m.voice);
 // Les messages texte sont aussi acceptés : copyMessage conserve leurs entités Telegram (gras, italique, liens et emoji personnalisés Premium).
@@ -30,25 +38,27 @@ const fileLabel = (m) => m.text ? 'Texte formaté' : m.video ? 'Vidéo' : m.docu
 const mainMenu = () => new InlineKeyboard()
   .text('📤 Nouvelle diffusion', 'new').row()
   .text('📡 Mes canaux', 'channels').text('🕒 Programmées', 'scheduled').row()
-  .text('📊 Historique', 'history').text('❓ Aide', 'help');
+  .text('📊 Historique', 'history').text('❓ Aide', 'help').row()
+  .text('👤 Mon compte', 'account');
 
 // Accessible à tous : permet à un futur utilisateur de te communiquer son identifiant.
-bot.command('id', async (ctx) => { if (ctx.chat.type === 'private') await ctx.reply(`Ton identifiant Telegram : ${ctx.from.id}`); });
+bot.command('id', async (ctx) => { if (ctx.chat.type === 'private') await ctx.reply(`🆔 Ton identifiant Telegram : ${ctx.from.id}`); });
 
 bot.command('start', async (ctx) => {
   if (ctx.chat.type !== 'private') return;
   if (!ownerId) {
     ownerId = String(ctx.from.id);
     await db.config.upsert({ where: { key: 'ownerId' }, update: { value: ownerId }, create: { key: 'ownerId', value: ownerId } });
-    await ctx.reply(`Rebecca est initialisée. Ton identifiant administrateur est ${ownerId}. Ajoute aussi OWNER_ID=${ownerId} dans les variables Render pour le conserver après redéploiement.`);
+    await ctx.reply(`🎉 Rebecca est initialisée. Ton identifiant administrateur est ${ownerId}. Ajoute aussi OWNER_ID=${ownerId} dans les variables Render pour le conserver après redéploiement.`);
   }
-  if (!allowed(ctx)) return ctx.reply(`Rebecca est un bot privé de diffusion. Ton identifiant : ${ctx.from.id}`);
-  await ctx.reply('Bienvenue dans Rebecca 👋\nEnvoie-moi tes vidéos et fichiers, choisis les canaux, puis publie immédiatement ou programme la diffusion.', { reply_markup: mainMenu() });
+  if (!allowed(ctx)) return ctx.reply(`🔒 Rebecca est un bot privé de diffusion. Ton identifiant : ${ctx.from.id}`);
+  await ctx.reply('🎉', { entities: [] }).catch(() => {});
+  await ctx.reply('✨ Bienvenue dans Rebecca 👋\n\n🎬 Envoie-moi tes vidéos et fichiers, choisis les canaux, puis publie immédiatement ou programme la diffusion.', { reply_markup: mainMenu() });
 });
 
 bot.command(['aide', 'help'], async (ctx) => {
   if (!allowed(ctx)) return;
-  await ctx.reply('Commandes Rebecca :\n/start — menu principal\n/diffuser — préparer une diffusion\n/terminer — terminer l’envoi des fichiers\n/annuler — annuler le brouillon\n/canaux — afficher les canaux\n/programmees — publications à venir\n/historique — dernières diffusions\n/id — ton identifiant\n' + (owner(ctx) ? '/ajouter ID — donner l’accès\n/retirer ID — retirer l’accès\n/utilisateurs — liste des accès\n' : '') + '\nAjoute Rebecca comme administratrice de chaque canal avec le droit de publier. Ensuite, envoie /diffuser, transmets tes médias, puis /terminer.');
+  await ctx.reply('📖 Commandes Rebecca :\n\n🏠 /start — menu principal\n📤 /diffuser — préparer une diffusion\n✅ /terminer — terminer l’envoi des fichiers\n❌ /annuler — annuler le brouillon\n📡 /canaux — afficher les canaux\n🕒 /programmees — publications à venir\n📊 /historique — dernières diffusions\n🆔 /id — ton identifiant\n' + (owner(ctx) ? '➕ /ajouter ID — donner l’accès\n➖ /retirer ID — retirer l’accès\n👥 /utilisateurs — liste des accès\n' : '') + '\nAjoute Rebecca comme administratrice de chaque canal avec le droit de publier. Ensuite, envoie /diffuser, transmets tes médias, puis /terminer.');
 });
 
 // Enregistrement automatique des canaux où Rebecca est ajoutée comme administratrice.
@@ -62,7 +72,9 @@ bot.on('my_chat_member', async (ctx) => {
       return;
     }
     await db.channel.upsert({ where: { id: String(chat.id) }, update: { title: chat.title || chat.username || String(chat.id), username: chat.username ? `@${chat.username}` : null }, create: { id: String(chat.id), title: chat.title || chat.username || String(chat.id), username: chat.username ? `@${chat.username}` : null, addedBy: String(ctx.from.id) } });
-    if (ownerId) await bot.api.sendMessage(ownerId, `✅ Canal connecté à Rebecca : ${chat.title || chat.username || chat.id}`);
+    const saved = await db.channel.findUnique({ where: { id: String(chat.id) } });
+    const holder = saved?.addedBy || ownerId;
+    if (holder) await bot.api.sendMessage(holder, `✅ Canal ajouté à ton compte : ${chat.title || chat.username || chat.id}`).catch(() => {});
   } else if (member.status === 'left' || member.status === 'kicked' || member.status === 'member') {
     await db.channel.deleteMany({ where: { id: String(chat.id) } });
   }
@@ -73,11 +85,11 @@ bot.use(async (ctx, next) => {
   if (!ownerId) return next();
   if (allowed(ctx)) return next();
   if (ctx.callbackQuery) return ctx.answerCallbackQuery({ text: 'Accès réservé à l’administrateur.', show_alert: true });
-  if (ctx.message) return ctx.reply(`Accès réservé. Transmets cet identifiant à l’administrateur : ${ctx.from.id}`);
+  if (ctx.message) return ctx.reply(`🔒 Accès réservé. Transmets cet identifiant à l’administrateur : ${ctx.from.id}`);
 });
 
 bot.command('ajouter', async (ctx) => {
-  if (!owner(ctx)) return ctx.reply('Seul le propriétaire peut donner un accès.');
+  if (!owner(ctx)) return ctx.reply('⛔ Seul le propriétaire peut donner un accès.');
   const [id, ...rest] = ctx.match.trim().split(/\s+/);
   if (!/^\d{5,15}$/.test(id)) return ctx.reply('Usage : /ajouter 123456789 Nom\nLa personne obtient son identifiant en envoyant /id à Rebecca.');
   if (id === String(ownerId)) return ctx.reply('Tu es déjà le propriétaire.');
@@ -85,10 +97,10 @@ bot.command('ajouter', async (ctx) => {
   await db.access.upsert({ where: { id }, update: { name }, create: { id, name } });
   guests.add(id);
   await ctx.reply(`✅ Accès accordé à ${name || id}.`);
-  await bot.api.sendMessage(id, '✅ Tu as maintenant accès à Rebecca. Envoie /start.').catch(() => ctx.reply('Cette personne doit d’abord envoyer /start à Rebecca.'));
+  await bot.api.sendMessage(id, '✅ Ton compte Rebecca est activé.\n➕ Ajoute le bot comme administrateur de tes canaux, puis envoie /start.').catch(() => ctx.reply('Cette personne doit d’abord envoyer /start à Rebecca.'));
 });
 bot.command('retirer', async (ctx) => {
-  if (!owner(ctx)) return ctx.reply('Seul le propriétaire peut retirer un accès.');
+  if (!owner(ctx)) return ctx.reply('⛔ Seul le propriétaire peut retirer un accès.');
   const id = ctx.match.trim();
   if (!guests.has(id)) return ctx.reply('Usage : /retirer 123456789 (voir /utilisateurs).');
   guests.delete(id);
@@ -100,7 +112,7 @@ bot.command('retirer', async (ctx) => {
 bot.command('utilisateurs', async (ctx) => {
   if (!owner(ctx)) return;
   const rows = await db.access.findMany({ orderBy: { addedAt: 'asc' } });
-  await ctx.reply(rows.length ? rows.map((u) => `• ${u.name || 'Sans nom'} — ${u.id}`).join('\n') : 'Aucun utilisateur ajouté.');
+  await ctx.reply(rows.length ? rows.map((u) => `👤 ${u.name || 'Sans nom'} — ${u.id}`).join('\n') : '👥 Aucun utilisateur ajouté.');
 });
 
 // Découpe les longues listes en plusieurs messages (limite Telegram : 4096 caractères).
@@ -112,9 +124,9 @@ async function sendLong(chatId, text) {
   }
   if (part) await bot.api.sendMessage(chatId, part);
 }
-// Le propriétaire voit tous les canaux ; un invité seulement ceux qu'il a lui-même ajoutés.
+// Chaque compte ne voit que ses canaux.
 async function listChannels(userId) {
-  const where = String(userId) === String(ownerId) ? {} : { addedBy: String(userId) };
+  const where = String(userId) === String(ownerId) ? { OR: [{ addedBy: null }, { addedBy: String(userId) }] } : { addedBy: String(userId) };
   return db.channel.findMany({ where, orderBy: { title: 'asc' } });
 }
 function channelKeyboard(userId, selected, page = 0) {
@@ -129,11 +141,19 @@ function channelKeyboard(userId, selected, page = 0) {
       if (start + PAGE_SIZE < all.length) kb.text('➡️', `page:${page + 1}`);
       kb.row();
     }
-    kb.text('Tout sélectionner', 'selectall').text('Vider', 'clear').row();
-    kb.text(`Continuer ➡️ (${selected.length}/${all.length})`, 'choose_time').row().text('Annuler', 'cancel');
+    kb.text('✅ Tout sélectionner', 'selectall').text('🧹 Vider', 'clear').row();
+    kb.text(`Continuer ➡️ (${selected.length}/${all.length})`, 'choose_time').row().text('❌ Annuler', 'cancel');
     return kb;
   };
 }
+
+async function sendAccount(ctx) {
+  const id = String(ctx.from.id);
+  const channels = await listChannels(id);
+  const scheduled = await db.broadcast.count({ where: { ownerId: id, status: 'SCHEDULED' } });
+  await sendLong(ctx.chat.id, `👤 Mon compte\n🆔 ${id}\n${owner(ctx) ? '👑 Propriétaire' : '⭐ Utilisateur'}\n📡 Canaux : ${channels.length}\n🕒 Programmées : ${scheduled}\n\n➕ Pour ajouter un canal : ajoute ce bot comme administrateur de ton canal, avec le droit de publier.`);
+}
+bot.command('compte', async (ctx) => { if (allowed(ctx)) await sendAccount(ctx); });
 
 bot.command('diffuser', async (ctx) => {
   if (!allowed(ctx)) return;
@@ -142,40 +162,40 @@ bot.command('diffuser', async (ctx) => {
 });
 bot.command('publier', async (ctx) => {
   if (!allowed(ctx)) return;
-  await ctx.reply('Pour préparer une nouvelle publication, utilise /diffuser.');
+  await ctx.reply('💡 Pour préparer une nouvelle publication, utilise /diffuser.');
 });
 bot.command('terminer', async (ctx) => {
   if (!allowed(ctx)) return;
   const d = drafts.get(String(ctx.from.id));
-  if (!d || d.step !== 'files' || !d.messageIds.length) return ctx.reply('Aucun fichier reçu. Commence par /diffuser.');
+  if (!d || d.step !== 'files' || !d.messageIds.length) return ctx.reply('⚠️ Aucun fichier reçu. Commence par /diffuser.');
   d.step = 'channels';
   const kb = await (await channelKeyboard(ctx.from.id, d.selected))();
   await ctx.reply(`📡 Choisis les canaux de destination.\nFichiers reçus : ${d.messageIds.length}`, { reply_markup: kb });
 });
-bot.command('annuler', async (ctx) => { if (!allowed(ctx)) return; drafts.delete(String(ctx.from.id)); await ctx.reply('Brouillon annulé.'); });
+bot.command('annuler', async (ctx) => { if (!allowed(ctx)) return; drafts.delete(String(ctx.from.id)); await ctx.reply('🗑️ Brouillon annulé.'); });
 
 bot.command('canaux', async (ctx) => {
   if (!allowed(ctx)) return;
   const channels = await listChannels(ctx.from.id);
-  await sendLong(ctx.chat.id, channels.length ? channels.map((c, i) => `${i + 1}. ${c.title}${c.username ? ` (${c.username})` : ''}`).join('\n') : 'Aucun canal connecté. Ajoute Rebecca comme administratrice à un canal.');
+  await sendLong(ctx.chat.id, channels.length ? channels.map((c, i) => `${i + 1}. ${c.title}${c.username ? ` (${c.username})` : ''}`).join('\n') : '📭 Aucun canal connecté. Ajoute Rebecca comme administratrice à un canal.');
 });
 bot.command('programmees', async (ctx) => {
   if (!allowed(ctx)) return;
   const rows = await db.broadcast.findMany({ where: { status: 'SCHEDULED', ...scope(ctx) }, orderBy: { scheduledAt: 'asc' }, take: 30 });
-  if (!rows.length) return ctx.reply('Aucune diffusion programmée.');
-  for (const r of rows) await ctx.reply(`📦 ${r.id}\n${new Date(r.scheduledAt).toLocaleString('fr-FR', { timeZone: TIMEZONE })}\nCanaux : ${r.channelIds.length}`, { reply_markup: new InlineKeyboard().text('Annuler', `deletejob:${r.id}`) });
+  if (!rows.length) return ctx.reply('📭 Aucune diffusion programmée.');
+  for (const r of rows) await ctx.reply(`📦 ${r.id}\n${new Date(r.scheduledAt).toLocaleString('fr-FR', { timeZone: TIMEZONE })}\n📡 Canaux : ${r.channelIds.length}`, { reply_markup: new InlineKeyboard().text('❌ Annuler', `deletejob:${r.id}`) });
 });
 bot.command('historique', async (ctx) => {
   if (!allowed(ctx)) return;
   const rows = await db.broadcast.findMany({ where: { status: { in: ['PUBLISHED', 'PARTIAL', 'FAILED'] }, ...scope(ctx) }, orderBy: { createdAt: 'desc' }, take: 10 });
-  await ctx.reply(rows.length ? rows.map((r) => `${r.status === 'PUBLISHED' ? '✅' : r.status === 'PARTIAL' ? '⚠️' : '❌'} ${r.createdAt.toLocaleString('fr-FR', { timeZone: TIMEZONE })} — ${r.results?.filter?.((x) => x.ok).length || 0}/${r.channelIds.length} canaux`).join('\n') : 'Aucune diffusion dans l’historique.');
+  await ctx.reply(rows.length ? rows.map((r) => `${r.status === 'PUBLISHED' ? '✅' : r.status === 'PARTIAL' ? '⚠️' : '❌'} ${r.createdAt.toLocaleString('fr-FR', { timeZone: TIMEZONE })} — ${r.results?.filter?.((x) => x.ok).length || 0}/${r.channelIds.length} canaux`).join('\n') : '📭 Aucune diffusion dans l’historique.');
 });
 
 bot.on('message', async (ctx, next) => {
   if (!allowed(ctx) || ctx.chat.type !== 'private') return next();
   const d = drafts.get(String(ctx.from.id));
   if (!d || d.step !== 'files' || !ctx.message || ctx.message.text?.startsWith('/')) return next();
-  if (!mediaMessage(ctx.message)) return ctx.reply('Type non pris en charge. Envoie un texte, une vidéo, une image, un audio ou un document.');
+  if (!mediaMessage(ctx.message)) return ctx.reply('🚫 Type non pris en charge. Envoie un texte, une vidéo, une image, un audio ou un document.');
   d.messageIds.push(ctx.message.message_id);
   if (captionable(ctx.message)) d.captionId = Math.min(d.captionId ?? Infinity, ctx.message.message_id);
   await ctx.reply(`✅ ${fileLabel(ctx.message)} reçu (${d.messageIds.length}). Envoie les autres fichiers ou tape /terminer.`);
@@ -188,12 +208,13 @@ bot.on('callback_query:data', async (ctx) => {
   const d = drafts.get(id);
   if (action === 'choose_time' && d?.step === 'channels' && !d.selected.length) return ctx.answerCallbackQuery({ text: 'Sélectionne au moins un canal.', show_alert: true });
   await ctx.answerCallbackQuery();
+  if (action === 'account') return sendAccount(ctx);
   if (action === 'help') return ctx.reply('Utilise /diffuser, envoie tes médias, puis /terminer. Sélectionne les canaux et choisis publication immédiate ou programmée.');
   if (action === 'new') return ctx.reply('Commence par /diffuser pour envoyer tes fichiers.');
   if (action === 'channels') return sendLong(ctx.chat.id, (await listChannels(ctx.from.id)).map((c) => `• ${c.title}`).join('\n') || 'Aucun canal connecté.');
   if (action === 'scheduled') return ctx.reply('Utilise /programmees pour voir ou annuler les diffusions à venir.');
   if (action === 'history') return ctx.reply('Utilise /historique pour consulter les dernières diffusions.');
-  if (action === 'cancel') { drafts.delete(id); return ctx.editMessageText('Diffusion annulée.'); }
+  if (action === 'cancel') { drafts.delete(id); return ctx.editMessageText('🗑️ Diffusion annulée.'); }
   if (action === 'toggle' && d?.step === 'channels') {
     d.selected = d.selected.includes(value) ? d.selected.filter((x) => x !== value) : [...d.selected, value];
     return ctx.editMessageReplyMarkup({ reply_markup: await (await channelKeyboard(ctx.from.id, d.selected, Number(pageArg) || 0))() });
@@ -213,12 +234,12 @@ bot.on('callback_query:data', async (ctx) => {
   }
   if (action === 'schedule' && d?.step === 'when') {
     d.step = 'date';
-    return ctx.editMessageText('Envoie la date et l’heure au format JJ/MM/AAAA HH:MM (heure de Brazzaville). Exemple : 28/12/2026 18:30.');
+    return ctx.editMessageText('📅 Envoie la date et l’heure au format JJ/MM/AAAA HH:MM (heure de Brazzaville). Exemple : 28/12/2026 18:30.');
   }
   if (action === 'deletejob') {
     const row = await db.broadcast.findUnique({ where: { id: value } });
     if (row && row.status === 'SCHEDULED' && (owner(ctx) || row.ownerId === id)) await db.broadcast.update({ where: { id: value }, data: { status: 'CANCELLED' } });
-    return ctx.editMessageText('Programmation annulée si elle était encore en attente.');
+    return ctx.editMessageText('🗑️ Programmation annulée si elle était encore en attente.');
   }
 });
 
@@ -228,7 +249,7 @@ bot.command('sanslegende', async (ctx) => {
   if (!d || d.step !== 'caption') return ctx.reply('Aucune diffusion en attente de légende.');
   d.caption = '';
   d.step = 'when';
-  await ctx.reply('Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('Annuler', 'cancel') });
+  await ctx.reply('⏰ Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('❌ Annuler', 'cancel') });
 });
 
 bot.on('message:text', async (ctx, next) => {
@@ -239,16 +260,16 @@ bot.on('message:text', async (ctx, next) => {
     d.caption = ctx.message.text.slice(0, 1024);
     d.captionEntities = (ctx.message.entities || []).filter((e) => e.offset + e.length <= d.caption.length);
     d.step = 'when';
-    return ctx.reply('Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('Annuler', 'cancel') });
+    return ctx.reply('⏰ Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('❌ Annuler', 'cancel') });
   }
   if (d.step === 'date') {
     const m = ctx.message.text.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+([01]?\d|2[0-3]):([0-5]\d)$/);
-    if (!m) return ctx.reply('Format attendu : JJ/MM/AAAA HH:MM.');
+    if (!m) return ctx.reply('⚠️ Format attendu : JJ/MM/AAAA HH:MM.');
     const [, ds, ms, ys, hs, mins] = m;
     // Africa/Brazzaville est UTC+1 : conversion explicite pour ne pas dépendre du fuseau du serveur Render.
     const date = new Date(Date.UTC(Number(ys), Number(ms) - 1, Number(ds), Number(hs) - 1, Number(mins)));
     const check = new Date(Date.UTC(Number(ys), Number(ms) - 1, Number(ds)));
-    if (check.getUTCFullYear() !== Number(ys) || check.getUTCMonth() !== Number(ms) - 1 || check.getUTCDate() !== Number(ds) || date.getTime() <= Date.now()) return ctx.reply('Date invalide ou déjà passée. Réessaie.');
+    if (check.getUTCFullYear() !== Number(ys) || check.getUTCMonth() !== Number(ms) - 1 || check.getUTCDate() !== Number(ds) || date.getTime() <= Date.now()) return ctx.reply('❌ Date invalide ou déjà passée. Réessaie.');
     drafts.delete(String(ctx.from.id));
     await createAndPublish(d, String(ctx.from.id), date);
     return ctx.reply(`🗓️ Diffusion programmée pour ${date.toLocaleString('fr-FR', { timeZone: TIMEZONE })}.`);
@@ -312,10 +333,21 @@ async function publish(broadcastId) {
   const row = await db.broadcast.findUnique({ where: { id: broadcastId } });
   const permitted = await listChannels(row.ownerId);
   const titles = new Map(permitted.map((c) => [c.id, c.title]));
-  if (String(row.ownerId) !== String(ownerId)) row.channelIds = row.channelIds.filter((id) => titles.has(id));
+  row.channelIds = row.channelIds.filter((id) => titles.has(id));
   const started = Date.now();
   const results = new Array(row.channelIds.length);
   let next = 0;
+  let done = 0;
+  const bar = () => {
+    const pct = Math.round((done / row.channelIds.length) * 100) || 0;
+    const full = Math.floor(pct / 10);
+    return `🚀 Diffusion en cours…\n${'🟩'.repeat(full)}${'⬜'.repeat(10 - full)} ${pct}%\n📡 ${done}/${row.channelIds.length} canaux`;
+  };
+  // L'affichage ne doit jamais bloquer ni faire échouer la diffusion.
+  const progress = await bot.api.sendMessage(row.ownerId, bar()).catch(() => null);
+  let shown = 0;
+  const refresh = () => (progress ? bot.api.editMessageText(row.ownerId, progress.message_id, bar()).catch(() => {}) : null);
+  const timer = setInterval(() => { if (done !== shown) { shown = done; refresh(); } }, 2000);
   const worker = async () => {
     while (next < row.channelIds.length) {
       const i = next++;
@@ -327,9 +359,12 @@ async function publish(broadcastId) {
       } catch (error) {
         results[i] = { channelId, title, ok: false, error: error.description || error.message };
       }
+      done++;
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, row.channelIds.length) }, worker));
+  clearInterval(timer);
+  await refresh();
   const successes = results.filter((x) => x.ok).length;
   const status = successes === results.length ? 'PUBLISHED' : successes > 0 ? 'PARTIAL' : 'FAILED';
   await db.broadcast.update({ where: { id: row.id }, data: { status, publishedAt: new Date(), results } });
