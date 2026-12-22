@@ -1,0 +1,23 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+model Config {
+  key   String @id
+  value String
+}
+model Channel {
+  id    String @id
+  title String
+}
+model Series {
+  id   Int    @id @default(autoincrement())
+  name String @unique
+  lang String
+  day  String
+  hour String @default("18:00")
+  next Int    @default(1)
+}
