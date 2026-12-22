@@ -1,0 +1,6 @@
+{
+  "name": "rebecca-bot",
+  "type": "module",
+  "scripts": { "build": "prisma generate && prisma db push", "start": "node bot.js" },
+  "dependencies": { "@prisma/client": "^6.19.0", "prisma": "^6.19.0", "grammy": "^1.30.0" }
+}
