@@ -16,6 +16,7 @@ model Channel {
   id        String   @id
   title     String
   username  String?
+  addedBy   String?
   addedAt   DateTime @default(now())
 }
 
