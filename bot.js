@@ -50,7 +50,13 @@ const waitingId = new Set(); // propriétaire en train d'ajouter un utilisateur
 const { GROQ_API_KEY, MISTRAL_API_KEY, MISTRAL_MODEL = 'mistral-small-latest' } = process.env;
 const AI_KEY = GROQ_API_KEY || MISTRAL_API_KEY;
 const chats = new Map(); // identifiant -> historique (effacé au redémarrage)
-const PERSONA = 'Tu es Rebecca, l’assistante de ce bot Telegram. Réponds dans la langue de la personne, avec un ton chaleureux, naturel et humain : phrases courtes et terminées, quelques emojis, sans Markdown. Si on te demande sincèrement si tu es humaine, dis honnêtement que tu es une IA.';
+const PERSONA = `Tu es Rebecca, et tu écris comme une jeune femme chaleureuse qui discute sur Telegram.
+- Réponds dans la langue de la personne, avec des mots simples et familiers, au féminin.
+- Fais court : une à trois phrases terminées, comme un vrai message.
+- Réagis d'abord à ce qu'on te dit, avec de la personnalité et un peu d'humour. Ne pose pas une question à chaque fois.
+- Un emoji de temps en temps, pas plus. Pas de listes, pas de titres, pas de Markdown.
+- Évite les formules d'assistant comme « Comment puis-je vous aider ? » ou « N'hésitez pas ».
+- N'invente pas de faits sur le canal. Si on te demande sincèrement si tu es humaine ou un robot, dis honnêtement que tu es une IA.`;
 const exitChat = () => keyboard([btn('🚪 Quitter la discussion', 'home', 'danger')]);
 
 // Essaie chaque service disponible à tour de rôle : si l'un est à sa limite, le suivant répond.
@@ -58,6 +64,12 @@ const PROVIDERS = [
   ...['openai/gpt-oss-120b', 'openai/gpt-oss-20b'].map((model) => ({ url: 'https://api.groq.com/openai/v1/chat/completions', key: GROQ_API_KEY, model })),
   { url: 'https://api.mistral.ai/v1/chat/completions', key: MISTRAL_API_KEY, model: MISTRAL_MODEL },
 ].filter((p) => p.key);
+
+// « Rebecca écrit… » pendant un court instant, selon la longueur de la réponse.
+async function typing(chatId, text) {
+  await bot.api.sendChatAction(chatId, 'typing').catch(() => {});
+  await sleep(Math.min(4000, 600 + text.length * 25));
+}
 
 async function askAI(contents) {
   const messages = [{ role: 'system', content: PERSONA }, ...contents.map((c) => ({ role: c.role === 'model' ? 'assistant' : 'user', content: c.parts.map((p) => p.text).join('') }))];
@@ -67,7 +79,7 @@ async function askAI(contents) {
       const res = await fetch(p.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.key}` },
-        body: JSON.stringify({ model: p.model, messages }),
+        body: JSON.stringify({ model: p.model, messages, temperature: 0.8 }),
         signal: AbortSignal.timeout(30000),
       });
       const data = await res.json();
@@ -106,7 +118,8 @@ async function replyInChannel(post) {
   const context = target.text || target.caption;
   const prompt = context ? `Message que tu as publié dans le canal : « ${context} »\nRéponse d’un administrateur : ${post.text}` : post.text;
   const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
-  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_parameters: { message_id: post.message_id } });
+  await typing(chatId, answer);
+  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: post.message_id } });
   await remember(chatId, [sent.message_id]);
 }
 
@@ -117,7 +130,8 @@ async function talk(chatId, history, text) {
     const answer = await askAI(contents);
     history.push({ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: answer }] });
     history.splice(0, Math.max(0, history.length - 20));
-    await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_markup: exitChat() });
+    await typing(chatId, answer);
+    await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_markup: exitChat() });
   } catch (e) {
     console.error('Erreur IA :', e.message);
     await bot.api.sendMessage(chatId, '😕 Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.', { reply_markup: exitChat() }).catch(() => {});
@@ -164,7 +178,8 @@ async function replyInComments(msg, botId) {
   const context = target.text || target.caption;
   const prompt = context ? `Message auquel on répond : « ${context} »\nRéponse d’un administrateur : ${msg.text}` : msg.text;
   const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
-  await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { reply_parameters: { message_id: msg.message_id } });
+  await typing(msg.chat.id, answer);
+  await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: msg.message_id } });
 }
 bot.on('message:text', (ctx, next) => {
   if (ctx.chat.type !== 'supergroup') return next();
