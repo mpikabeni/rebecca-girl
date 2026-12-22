@@ -52,20 +52,43 @@ const chats = new Map(); // identifiant -> historique (effacé au redémarrage)
 const PERSONA = 'Tu es Rebecca, l’assistante de ce bot Telegram. Réponds dans la langue de la personne, avec un ton chaleureux, naturel et humain : phrases courtes et terminées, quelques emojis, sans Markdown. Si on te demande sincèrement si tu es humaine, dis honnêtement que tu es une IA.';
 const exitChat = () => keyboard([btn('🚪 Quitter la discussion', 'home', 'danger')]);
 
+async function askGemini(contents) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: PERSONA }] }, contents }),
+    signal: AbortSignal.timeout(45000),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(`${res.status} ${data.error?.message || ''}`);
+  const answer = (data.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('').trim();
+  if (!answer) throw new Error('Réponse vide');
+  return answer;
+}
+
+// Messages publiés par le bot dans les canaux : on répond seulement aux réponses à ceux-là.
+const remember = (chatId, ids) => db.botPost.createMany({ data: ids.map((m) => ({ key: `${chatId}:${m}` })), skipDuplicates: true })
+  .catch((e) => console.error('Mémorisation impossible :', e.message));
+
+async function replyInChannel(post) {
+  const chatId = String(post.chat.id);
+  const target = post.reply_to_message;
+  if (!(await db.botPost.findUnique({ where: { key: `${chatId}:${target.message_id}` } }))) return;
+  const channel = await db.channel.findUnique({ where: { id: chatId } });
+  const holder = channel?.addedBy;
+  if (!channel || (holder && holder !== String(ownerId) && !guests.has(holder))) return; // accès retiré
+  const context = target.text || target.caption;
+  const prompt = context ? `Message que tu as publié dans le canal : « ${context} »\nRéponse d’un administrateur : ${post.text}` : post.text;
+  const answer = await askGemini([{ role: 'user', parts: [{ text: prompt }] }]);
+  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_parameters: { message_id: post.message_id } });
+  await remember(chatId, [sent.message_id]);
+}
+
 async function talk(chatId, history, text) {
   await bot.api.sendChatAction(chatId, 'typing').catch(() => {});
   const contents = [...history, { role: 'user', parts: [{ text }] }];
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-      body: JSON.stringify({ systemInstruction: { parts: [{ text: PERSONA }] }, contents }),
-      signal: AbortSignal.timeout(45000),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(`${res.status} ${data.error?.message || ''}`);
-    const answer = (data.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('').trim();
-    if (!answer) throw new Error('Réponse vide');
+    const answer = await askGemini(contents);
     history.push({ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: answer }] });
     history.splice(0, Math.max(0, history.length - 20));
     await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_markup: exitChat() });
@@ -87,6 +110,12 @@ bot.command('start', async (ctx) => {
   chats.delete(String(ctx.from.id));
   await ctx.reply('🎉', { entities: [] }).catch(() => {});
   await ctx.reply('✨ Bienvenue dans Rebecca 👋\n\n🎬 Envoie-moi directement un texte, une vidéo, une image, un fichier ou un autocollant, puis choisis la destination.', { reply_markup: mainMenu(ctx.from.id) });
+});
+
+// Dans un canal, seuls les administrateurs peuvent publier : une réponse vient donc d'un admin.
+bot.on('channel_post:text', (ctx) => {
+  if (!GEMINI_API_KEY || !ctx.channelPost.reply_to_message) return;
+  replyInChannel(ctx.channelPost).catch((e) => console.error('Réponse canal impossible :', e.message));
 });
 
 // Enregistrement automatique des canaux où Rebecca est ajoutée comme administratrice.
@@ -334,6 +363,7 @@ async function copyToChannel(row, channelId) {
     for (let i = 0; i < group.length; i += 100) {
       const part = group.slice(i, i + 100);
       const sent = await send(part.length, () => bot.api.copyMessages(channelId, row.sourceChat, part));
+      await remember(channelId, sent.map((x) => x.message_id));
       if (sent.length < part.length) throw new Error(`${part.length - sent.length} message(s) non copié(s)`);
     }
   };
@@ -420,7 +450,7 @@ server.listen(Number(PORT), async () => {
   try {
     if (!ownerId) ownerId = (await db.config.findUnique({ where: { key: 'ownerId' } }))?.value || null;
     for (const u of await db.access.findMany()) guests.add(u.id);
-    await bot.api.setWebhook(`${RENDER_EXTERNAL_URL.replace(/\/$/, '')}/webhook`, { secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'callback_query', 'my_chat_member'] });
+    await bot.api.setWebhook(`${RENDER_EXTERNAL_URL.replace(/\/$/, '')}/webhook`, { secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'channel_post', 'callback_query', 'my_chat_member'] });
     await bot.api.setMyCommands([{ command: 'start', description: 'Ouvrir le menu' }]).catch(() => {});
     console.log('Rebecca est en ligne.');
     // Réveil : le backend appelle sa propre adresse publique toutes les 5 minutes.
