@@ -1,6 +1,8 @@
 {
-  "name": "rebecca-bot",
+  "name": "rebecca-diffusion-bot",
+  "version": "1.0.0",
+  "private": true,
   "type": "module",
-  "scripts": { "build": "prisma generate && prisma db push", "start": "node bot.js" },
-  "dependencies": { "@prisma/client": "^6.19.0", "prisma": "^6.19.0", "grammy": "^1.30.0" }
+  "scripts": {"build": "prisma generate && prisma db push", "start": "node bot.js"},
+  "dependencies": {"@prisma/client": "^6.19.0", "grammy": "^1.30.0", "prisma": "^6.19.0"}
 }

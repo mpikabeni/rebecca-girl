@@ -1,31 +1,40 @@
-# Installer Rebecca
+# Rebecca — Bot Telegram de diffusion multicanal
 
-1. Dans Telegram, ouvre @BotFather, tape /newbot et copie le token.
-2. Crée une base PostgreSQL (Prisma Postgres) et copie son adresse `postgres://...`.
-3. Mets ces fichiers dans un dépôt GitHub **privé** (garde le dossier `prisma`).
-4. Sur Render : New > Web Service, choisis le dépôt.
-   - Build Command : `npm install && npm run build`
-   - Start Command : `npm start`
-5. Variables d'environnement :
-   - `BOT_TOKEN` : le token
-   - `DATABASE_URL` : l'adresse de la base
-   - `WEBHOOK_SECRET` : un long mot secret (lettres et chiffres)
-   - `OWNER_ID` : ton identifiant (laisse vide au début, envoie /start au bot, puis ajoute-le)
-   - `TIMEZONE` : facultatif (Africa/Brazzaville par défaut)
-6. Ajoute Rebecca comme **administrateur** de chaque canal, avec le droit de publier.
-7. Configure : `/sticker hebdo`, `/sticker fini`, `/texte ...`, puis `/publier`.
+Rebecca reçoit des vidéos, images, audios et documents dans une conversation privée, permet de sélectionner plusieurs canaux Telegram, puis publie immédiatement ou à une date programmée. Les canaux, brouillons de diffusion persistants et historiques sont gérés avec Prisma/PostgreSQL.
 
-## Planning (rappels seulement)
-    /planning
-    lundi | 18:00 | Série A VF
-    mardi | 20:00 | Série B VOSTFR
+## 1. Préparer Telegram
+1. Crée le bot avec [@BotFather](https://t.me/BotFather) et récupère son token.
+2. Ouvre une conversation privée avec Rebecca et envoie `/start` pour obtenir ton identifiant Telegram.
+3. Ajoute Rebecca comme administratrice de chaque canal avec le droit **Publier des messages**. L'ajout est détecté automatiquement.
 
-Rebecca te rappelle à l'heure indiquée, chaque semaine. `/planning` seul l'affiche pour le modifier.
+## 2. Déployer sur Render
+Utilise le dépôt Git contenant ces fichiers et crée un **Web Service**.
+- Build Command : `npm install && npm run build`
+- Start Command : `npm start`
+- Runtime : Node
 
-## Moment de publication
-Après le choix des canaux : **Maintenant** ou **Choisir date et heure** (ex. 28/12 18:30).
-`/attente` permet de voir et d'annuler les publications programmées.
+Variables d'environnement Render :
+- `BOT_TOKEN` : token fourni par BotFather
+- `DATABASE_URL` : URL PostgreSQL utilisée par Prisma
+- `WEBHOOK_SECRET` : secret alphanumérique long, au moins 32 caractères
+- `OWNER_ID` : ton identifiant Telegram numérique obtenu après `/start`
+- `RENDER_EXTERNAL_URL` : URL HTTPS publique du service Render, par exemple `https://rebecca-xxxx.onrender.com`
+- `TIMEZONE` : `Africa/Brazzaville`
 
-## Réveil du serveur
-Rebecca appelle sa propre adresse toutes les 5 minutes. Cela ne la réveille pas si elle est déjà arrêtée :
-en secours, ajoute l'adresse du site dans UptimeRobot (intervalle 5 minutes).
+Le service doit être joignable en HTTPS. Render doit utiliser le même PostgreSQL que celui indiqué dans `DATABASE_URL`. Ne publie jamais le token ni l'URL de base de données.
+
+## 3. Utilisation
+1. Envoie `/diffuser` à Rebecca.
+2. Envoie un ou plusieurs médias (vidéo, image, audio ou document).
+3. Envoie `/terminer`.
+4. Sélectionne les canaux destinataires et appuie sur **Continuer**.
+5. Saisis une légende commune ou `/sanslegende`.
+6. Choisis **Maintenant** ou **Programmer**, puis indique `JJ/MM/AAAA HH:MM` (heure de Brazzaville).
+
+Commandes : `/start`, `/aide`, `/diffuser`, `/terminer`, `/annuler`, `/canaux`, `/programmees`, `/historique`.
+
+## Notes
+- Rebecca copie les messages depuis ta conversation privée : les médias restent dans Telegram, ils ne sont pas téléchargés sur le disque Render.
+- Les publications programmées sont enregistrées dans PostgreSQL et survivent à un redémarrage du service.
+- Le service Render doit rester actif pour exécuter les publications à l'heure prévue. Un service qui s'endort ou est suspendu ne peut pas publier pendant son arrêt.
+- Pour les très gros volumes, ajoute une file de travaux dédiée et un mécanisme de verrouillage distribué avant d'augmenter le nombre d'instances.

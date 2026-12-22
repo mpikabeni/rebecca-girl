@@ -1,283 +1,259 @@
-import { createServer } from "node:http";
-import { Bot, InlineKeyboard, webhookCallback } from "grammy";
-import { PrismaClient } from "@prisma/client";
+import { createServer } from 'node:http';
+import { Bot, InlineKeyboard, webhookCallback } from 'grammy';
+import { PrismaClient } from '@prisma/client';
 
-const { BOT_TOKEN, OWNER_ID, WEBHOOK_SECRET, RENDER_EXTERNAL_URL,
-  TIMEZONE = "Africa/Brazzaville", PORT = 3000 } = process.env;
+const { BOT_TOKEN, OWNER_ID: ENV_OWNER_ID, WEBHOOK_SECRET, RENDER_EXTERNAL_URL,
+  TIMEZONE = 'Africa/Brazzaville', PORT = 3000 } = process.env;
+if (!BOT_TOKEN) throw new Error('BOT_TOKEN est manquant.');
+if (!WEBHOOK_SECRET) throw new Error('WEBHOOK_SECRET est manquant.');
+if (!RENDER_EXTERNAL_URL) throw new Error('RENDER_EXTERNAL_URL est manquant.');
+
 const db = new PrismaClient();
 const bot = new Bot(BOT_TOKEN);
-const DAYS = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
-const LANGS = ["VF", "VOSTFR", "VF+VOSTFR"];
+let ownerId = ENV_OWNER_ID || null;
+const drafts = new Map();
+const PAGE_SIZE = 8;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const owner = (ctx) => ownerId && String(ctx.from?.id) === String(ownerId);
+const mediaMessage = (m) => Boolean(m.video || m.document || m.photo || m.audio || m.animation || m.voice || m.video_note);
+const fileLabel = (m) => m.video ? 'Vidéo' : m.document ? `Document${m.document.file_name ? ` : ${m.document.file_name}` : ''}` : m.photo ? 'Image' : m.audio ? 'Audio' : m.animation ? 'Animation' : m.voice ? 'Message vocal' : m.video_note ? 'Vidéo ronde' : 'Message';
 
-const get = async (key, def = null) => (await db.config.findUnique({ where: { key } }))?.value ?? def;
-const set = (key, value) => db.config.upsert({ where: { key }, update: { value }, create: { key, value } });
-const getDraft = async () => JSON.parse(await get("draft", "null"));
-const saveDraft = (d) => set("draft", JSON.stringify(d));
+const mainMenu = () => new InlineKeyboard()
+  .text('📤 Nouvelle diffusion', 'new').row()
+  .text('📡 Mes canaux', 'channels').text('🕒 Programmées', 'scheduled').row()
+  .text('📊 Historique', 'history').text('❓ Aide', 'help');
 
-// Canal ajouté ou retiré : mémorisé automatiquement
-bot.on("my_chat_member", async (ctx) => {
-  const { chat, from, new_chat_member: m } = ctx.myChatMember;
-  if (chat.type !== "channel") return;
-  const id = String(chat.id);
-  if (m.status === "administrator" && String(from.id) === OWNER_ID) {
-    await db.channel.upsert({ where: { id }, update: { title: chat.title }, create: { id, title: chat.title } });
-    await bot.api.sendMessage(OWNER_ID, `✅ Canal ajouté : ${chat.title}`);
-  } else if (m.status !== "administrator") {
-    await db.channel.deleteMany({ where: { id } });
+bot.command('start', async (ctx) => {
+  if (!ownerId) {
+    ownerId = String(ctx.from.id);
+    await ctx.reply(`Rebecca est initialisée. Ton identifiant administrateur est ${ownerId}. Ajoute aussi OWNER_ID=${ownerId} dans les variables Render pour le conserver après redéploiement.`);
+  }
+  if (!owner(ctx)) return ctx.reply('Rebecca est un bot privé de diffusion.');
+  await ctx.reply('Bienvenue dans Rebecca 👋\nEnvoie-moi tes vidéos et fichiers, choisis les canaux, puis publie immédiatement ou programme la diffusion.', { reply_markup: mainMenu() });
+});
+
+bot.command(['aide', 'help'], async (ctx) => {
+  if (!owner(ctx)) return;
+  await ctx.reply('Commandes Rebecca :\n/start — menu principal\n/diffuser — préparer une diffusion\n/terminer — terminer l’envoi des fichiers\n/annuler — annuler le brouillon\n/canaux — afficher les canaux\n/programmees — publications à venir\n/historique — dernières diffusions\n\nAjoute Rebecca comme administratrice de chaque canal avec le droit de publier. Ensuite, envoie /diffuser, transmets tes médias, puis /terminer.');
+});
+
+// Enregistrement automatique des canaux où Rebecca est ajoutée comme administratrice.
+bot.on('my_chat_member', async (ctx) => {
+  const { chat, new_chat_member: member } = ctx.myChatMember;
+  if (chat.type !== 'channel') return;
+  if (member.status === 'administrator') {
+    await db.channel.upsert({ where: { id: String(chat.id) }, update: { title: chat.title || chat.username || String(chat.id), username: chat.username ? `@${chat.username}` : null }, create: { id: String(chat.id), title: chat.title || chat.username || String(chat.id), username: chat.username ? `@${chat.username}` : null } });
+    if (ownerId) await bot.api.sendMessage(ownerId, `✅ Canal connecté à Rebecca : ${chat.title || chat.username || chat.id}`);
+  } else if (member.status === 'left' || member.status === 'kicked' || member.status === 'member') {
+    await db.channel.deleteMany({ where: { id: String(chat.id) } });
   }
 });
 
-// Bot personnel : seul le propriétaire peut l'utiliser
 bot.use(async (ctx, next) => {
-  if (ctx.chat?.type !== "private") return;
-  if (!OWNER_ID) return ctx.reply(`Ton identifiant : ${ctx.from.id} (à mettre dans OWNER_ID)`);
-  if (String(ctx.from.id) === OWNER_ID) await next();
+  if (ctx.chat?.type !== 'private') return;
+  if (!ownerId) return next();
+  if (owner(ctx)) return next();
+  if (ctx.callbackQuery) return ctx.answerCallbackQuery({ text: 'Accès réservé à l’administrateur.', show_alert: true });
+  if (ctx.message) return ctx.reply('Accès réservé à l’administrateur.');
 });
 
-bot.command(["start", "aide"], (ctx) => ctx.reply(
-`Bonjour, je suis Rebecca 👋
-/publier : publier des épisodes
-/planning : voir ou écrire tes rappels de la semaine
-/attente : voir ou annuler les publications programmées
-/canaux : voir les canaux
-/sticker hebdo ou /sticker fini : enregistrer l'autocollant
-/texte Ton message : texte pour encourager les réactions
-/modele EPISODE {numero} {langue} : texte sous les vidéos ({titre} possible)
-/annuler : annuler`));
-
-// Prochain créneau (jour + heure) dans ton fuseau
-const localNow = () => new Date(new Date().toLocaleString("en-US", { timeZone: TIMEZONE }));
-function nextSlot(day, hour) {
-  const local = localNow(), t = new Date(local);
-  const [h, m] = hour.split(":").map(Number);
-  t.setHours(h, m, 0, 0);
-  t.setDate(t.getDate() + ((DAYS.indexOf(day) - t.getDay() + 7) % 7));
-  if (t <= local) t.setDate(t.getDate() + 7);
-  return Date.now() + (t - local);
+async function listChannels() { return db.channel.findMany({ orderBy: { title: 'asc' } }); }
+function channelKeyboard(selected, page = 0) {
+  return async () => {
+    const all = await listChannels();
+    const start = page * PAGE_SIZE;
+    const shown = all.slice(start, start + PAGE_SIZE);
+    const kb = new InlineKeyboard();
+    for (const c of shown) kb.text(`${selected.includes(c.id) ? '☑️' : '▫️'} ${(c.title || c.id).slice(0, 35)}`, `toggle:${c.id}`).row();
+    if (all.length > PAGE_SIZE) {
+      if (page > 0) kb.text('⬅️', `page:${page - 1}`);
+      if (start + PAGE_SIZE < all.length) kb.text('➡️', `page:${page + 1}`);
+      kb.row();
+    }
+    kb.text('Tout sélectionner', 'selectall').text('Vider', 'clear').row();
+    kb.text('Continuer ➡️', 'choose_time').row().text('Annuler', 'cancel');
+    return kb;
+  };
 }
-const fmt = (at) => new Date(at).toLocaleString("fr-FR", { timeZone: TIMEZONE, weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
 
-async function schedule(ctx, d, at) {
-  const key = `queue_${Date.now()}`;
-  await set(key, JSON.stringify({ ...d, at }));
-  await saveDraft(null);
-  await ctx.reply(`📦 Programmé : ${fmt(at)}. Ne supprime pas les fichiers de notre discussion.`);
-}
-const jobs = () => db.config.findMany({ where: { key: { startsWith: "queue_" } } });
-bot.command("attente", async (ctx) => {
-  const list = await jobs();
-  if (!list.length) return ctx.reply("Rien en attente.");
-  for (const row of list) {
-    const j = JSON.parse(row.value);
-    await ctx.reply(`${j.title} (${j.lang}), dès l'épisode ${j.num} : ${fmt(j.at)}`,
-      { reply_markup: new InlineKeyboard().text("❌ Annuler", `del:${row.key}`) });
-  }
+bot.command('diffuser', async (ctx) => {
+  if (!owner(ctx)) return;
+  drafts.set(String(ctx.from.id), { step: 'files', sourceChat: String(ctx.chat.id), messageIds: [], selected: [], caption: '' });
+  await ctx.reply('📥 Envoie maintenant tes vidéos, images, audios ou documents. Tu peux en envoyer plusieurs. Quand tu as terminé, tape /terminer.');
 });
-const getPlan = async () => JSON.parse(await get("plan", "[]"));
-bot.command("planning", async (ctx) => {
-  const work = DAYS.slice(1, 6);
-  if (!ctx.match.trim()) {
-    const text = (await getPlan()).map((p) => `${p.day} | ${p.hour} | ${p.note}`).join("\n")
-      || "lundi | 18:00 | Série A VF\nmardi | 20:00 | Série B VOSTFR";
-    return ctx.reply(`Copie, modifie et renvoie ce message :\n\n/planning\n${text}`);
-  }
-  const rows = [];
-  for (const line of ctx.match.trim().split("\n").filter((l) => l.trim())) {
-    const [day = "", hour = "", ...rest] = line.split("|").map((v) => v.trim());
-    const row = { day: day.toLowerCase(), hour, note: rest.join(" ") };
-    if (!work.includes(row.day) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hour) || !row.note)
-      return ctx.reply(`Ligne incorrecte, rien n'a changé :\n${line}`);
-    rows.push(row);
-  }
-  rows.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.hour.localeCompare(b.hour));
-  await set("plan", JSON.stringify(rows));
-  await ctx.reply(`✅ Planning enregistré : ${rows.length} rappel(s) chaque semaine.`);
+bot.command('publier', async (ctx) => {
+  if (!owner(ctx)) return;
+  await ctx.reply('Pour préparer une nouvelle publication, utilise /diffuser.');
 });
-bot.command("canaux", async (ctx) => {
-  const list = await db.channel.findMany();
-  await ctx.reply(list.map((c) => `• ${c.title}`).join("\n") || "Aucun canal. Ajoute-moi comme administrateur.");
+bot.command('terminer', async (ctx) => {
+  if (!owner(ctx)) return;
+  const d = drafts.get(String(ctx.from.id));
+  if (!d || d.step !== 'files' || !d.messageIds.length) return ctx.reply('Aucun fichier reçu. Commence par /diffuser.');
+  d.step = 'channels';
+  const kb = await (await channelKeyboard(d.selected))();
+  await ctx.reply(`📡 Choisis les canaux de destination.\nFichiers reçus : ${d.messageIds.length}`, { reply_markup: kb });
 });
-bot.command("sticker", async (ctx) => {
-  const type = ctx.match.trim().toLowerCase();
-  if (!["hebdo", "fini"].includes(type)) return ctx.reply("Écris /sticker hebdo ou /sticker fini");
-  await set("await_sticker", type);
-  await ctx.reply(`Envoie-moi l'autocollant « ${type} ».`);
+bot.command('annuler', async (ctx) => { if (!owner(ctx)) return; drafts.delete(String(ctx.from.id)); await ctx.reply('Brouillon annulé.'); });
+
+bot.command('canaux', async (ctx) => {
+  if (!owner(ctx)) return;
+  const channels = await listChannels();
+  await ctx.reply(channels.length ? channels.map((c, i) => `${i + 1}. ${c.title}${c.username ? ` (${c.username})` : ''}`).join('\n') : 'Aucun canal connecté. Ajoute Rebecca comme administratrice à un canal.');
 });
-bot.command("texte", async (ctx) => {
-  if (!ctx.match) return ctx.reply("Écris /texte suivi de ton message.");
-  await set("reaction", ctx.match);
-  await ctx.reply("✅ Texte enregistré.");
+bot.command('programmees', async (ctx) => {
+  if (!owner(ctx)) return;
+  const rows = await db.broadcast.findMany({ where: { status: 'SCHEDULED' }, orderBy: { scheduledAt: 'asc' }, take: 30 });
+  if (!rows.length) return ctx.reply('Aucune diffusion programmée.');
+  for (const r of rows) await ctx.reply(`📦 ${r.id}\n${new Date(r.scheduledAt).toLocaleString('fr-FR', { timeZone: TIMEZONE })}\nCanaux : ${r.channelIds.length}`, { reply_markup: new InlineKeyboard().text('Annuler', `deletejob:${r.id}`) });
 });
-bot.command("modele", async (ctx) => {
-  if (!ctx.match) return ctx.reply("Exemple : /modele EPISODE {numero} {langue}");
-  await set("template", ctx.match);
-  await ctx.reply("✅ Modèle enregistré.");
-});
-bot.command("annuler", async (ctx) => { await saveDraft(null); await ctx.reply("Annulé."); });
-bot.command("publier", async (ctx) => {
-  await saveDraft(null);
-  await ctx.reply("Quel type ?", { reply_markup: new InlineKeyboard()
-    .text("📅 Hebdomadaire", "type:hebdo").text("✅ Déjà finie", "type:fini") });
+bot.command('historique', async (ctx) => {
+  if (!owner(ctx)) return;
+  const rows = await db.broadcast.findMany({ where: { status: { in: ['PUBLISHED', 'PARTIAL', 'FAILED'] } }, orderBy: { createdAt: 'desc' }, take: 10 });
+  await ctx.reply(rows.length ? rows.map((r) => `${r.status === 'PUBLISHED' ? '✅' : r.status === 'PARTIAL' ? '⚠️' : '❌'} ${r.createdAt.toLocaleString('fr-FR', { timeZone: TIMEZONE })} — ${r.results?.filter?.((x) => x.ok).length || 0}/${r.channelIds.length} canaux`).join('\n') : 'Aucune diffusion dans l’historique.');
 });
 
-async function channelKeyboard(selected) {
-  const kb = new InlineKeyboard();
-  for (const c of await db.channel.findMany({ orderBy: { title: "asc" } }))
-    kb.text(`${selected.includes(c.id) ? "☑️" : "⬜"} ${c.title}`, `ch:${c.id}`).row();
-  return kb.text("Tous", "ch:all").text("🚀 Publier", "go").row().text("❌ Annuler", "cancel");
-}
-const askChannels = async (ctx, d) => {
-  d.step = "channels"; d.selected = [];
-  await saveDraft(d);
-  await ctx.reply("Dans quels canaux ?", { reply_markup: await channelKeyboard([]) });
-};
+bot.on('message', async (ctx, next) => {
+  if (!owner(ctx) || ctx.chat.type !== 'private') return next();
+  const d = drafts.get(String(ctx.from.id));
+  if (!d || d.step !== 'files' || !ctx.message || ctx.message.text?.startsWith('/')) return next();
+  if (!mediaMessage(ctx.message)) return ctx.reply('Type non pris en charge. Envoie une vidéo, une image, un audio ou un document.');
+  d.messageIds.push(ctx.message.message_id);
+  await ctx.reply(`✅ ${fileLabel(ctx.message)} reçu (${d.messageIds.length}). Envoie les autres fichiers ou tape /terminer.`);
+});
 
-bot.on("callback_query:data", async (ctx) => {
+bot.on('callback_query:data', async (ctx) => {
+  if (!owner(ctx)) return;
   await ctx.answerCallbackQuery();
-  const [action, value] = ctx.callbackQuery.data.split(":");
-  if (action === "type") { await saveDraft({ type: value, step: "lang", files: [] }); return ctx.reply("Quelle langue ?", { reply_markup: new InlineKeyboard()
-    .text("VF", "lang:VF").text("VOSTFR", "lang:VOSTFR").text("VF+VOSTFR", "lang:VF+VOSTFR") }); }
-  if (action === "lang") {
-    const draft = await getDraft();
-    if (draft?.step !== "lang") return;
-    await saveDraft({ ...draft, lang: value, step: "info" });
-    return ctx.reply("Numéro de l'épisode ? (titre facultatif)\nExemple : 5 ou 5 | Ma série");
+  const [action, value] = ctx.callbackQuery.data.split(':');
+  const id = String(ctx.from.id);
+  const d = drafts.get(id);
+  if (action === 'help') return ctx.reply('Utilise /diffuser, envoie tes médias, puis /terminer. Sélectionne les canaux et choisis publication immédiate ou programmée.');
+  if (action === 'new') return ctx.reply('Commence par /diffuser pour envoyer tes fichiers.');
+  if (action === 'channels') return ctx.reply((await listChannels()).map((c) => `• ${c.title}`).join('\n') || 'Aucun canal connecté.');
+  if (action === 'scheduled') return ctx.reply('Utilise /programmees pour voir ou annuler les diffusions à venir.');
+  if (action === 'history') return ctx.reply('Utilise /historique pour consulter les dernières diffusions.');
+  if (action === 'cancel') { drafts.delete(id); return ctx.editMessageText('Diffusion annulée.'); }
+  if (action === 'toggle' && d?.step === 'channels') {
+    d.selected = d.selected.includes(value) ? d.selected.filter((x) => x !== value) : [...d.selected, value];
+    return ctx.editMessageReplyMarkup({ reply_markup: await (await channelKeyboard(d.selected))() });
   }
-  if (action === "del") {
-    await db.config.deleteMany({ where: { key: value } });
-    return ctx.editMessageText("Programmation annulée.");
+  if (action === 'page' && d?.step === 'channels') return ctx.editMessageReplyMarkup({ reply_markup: await (await channelKeyboard(d.selected, Number(value)))() });
+  if (action === 'selectall' && d?.step === 'channels') { d.selected = (await listChannels()).map((c) => c.id); return ctx.editMessageReplyMarkup({ reply_markup: await (await channelKeyboard(d.selected))() }); }
+  if (action === 'clear' && d?.step === 'channels') { d.selected = []; return ctx.editMessageReplyMarkup({ reply_markup: await (await channelKeyboard(d.selected))() }); }
+  if (action === 'choose_time' && d?.step === 'channels') {
+    if (!d.selected.length) return ctx.answerCallbackQuery({ text: 'Sélectionne au moins un canal.', show_alert: true });
+    d.step = 'caption';
+    return ctx.editMessageText('✍️ Envoie maintenant une légende commune à tous les fichiers, ou tape /sanslegende.');
   }
-  if (action === "cancel") { await saveDraft(null); return ctx.editMessageText("Annulé."); }
-  const d = await getDraft();
-  if (!d) return ctx.reply("Cette publication n'est plus active. Refais /publier.");
-  if (action === "done" && d.step === "files") {
-    if (!d.files.length) return ctx.reply("Envoie au moins un fichier.");
-    return askChannels(ctx, d);
-  }
-  if (d.step === "when") {
-    if (action === "pick") {
-      await saveDraft({ ...d, step: "date" });
-      return ctx.editMessageText("Écris la date et l'heure, exemple : 28/12 18:30");
-    }
-    if (action === "now") {
-      await saveDraft(null);
-      await ctx.editMessageText("⏳ Publication en cours…");
-      publish(d).catch(console.error);
-    }
+  if (action === 'now' && d?.step === 'when') {
+    drafts.delete(id);
+    await ctx.editMessageText('🚀 Diffusion lancée. Je t’enverrai le résultat.');
+    await createAndPublish(d, null);
     return;
   }
-  if (d.step !== "channels") return;
-  if (action === "ch") {
-    const all = (await db.channel.findMany()).map((c) => c.id);
-    d.selected = value === "all" ? (d.selected.length === all.length ? [] : all)
-      : d.selected.includes(value) ? d.selected.filter((i) => i !== value) : [...d.selected, value];
-    await saveDraft(d);
-    return ctx.editMessageReplyMarkup({ reply_markup: await channelKeyboard(d.selected) });
+  if (action === 'schedule' && d?.step === 'when') {
+    d.step = 'date';
+    return ctx.editMessageText('Envoie la date et l’heure au format JJ/MM/AAAA HH:MM (heure de Brazzaville). Exemple : 28/12/2026 18:30.');
   }
-  if (action === "go") {
-    if (!d.selected.length) return ctx.reply("Choisis au moins un canal.");
-    await saveDraft({ ...d, step: "when" });
-    const kb = new InlineKeyboard().text("🚀 Maintenant", "now").row().text("📆 Choisir date et heure", "pick").row();
-    return ctx.editMessageText("Quand publier ?", { reply_markup: kb.text("❌ Annuler", "cancel") });
+  if (action === 'deletejob') {
+    const row = await db.broadcast.findUnique({ where: { id: value } });
+    if (row && row.status === 'SCHEDULED') await db.broadcast.update({ where: { id: value }, data: { status: 'CANCELLED' } });
+    return ctx.editMessageText('Programmation annulée si elle était encore en attente.');
   }
 });
 
-async function publish(d) {
-  const template = await get("template", "EPISODE {numero} {langue}");
-  const sticker = await get(`sticker_${d.type}`);
-  const reaction = await get("reaction", "Réagissez si vous avez aimé ❤️🔥");
-  const files = [...d.files].sort((a, b) => a - b);
-  const report = [];
-  let ok = 0;
-  for (const id of d.selected) {
-    const name = (await db.channel.findUnique({ where: { id } }))?.title ?? id;
+bot.command('sanslegende', async (ctx) => {
+  if (!owner(ctx)) return;
+  const d = drafts.get(String(ctx.from.id));
+  if (!d || d.step !== 'caption') return ctx.reply('Aucune diffusion en attente de légende.');
+  d.caption = '';
+  d.step = 'when';
+  await ctx.reply('Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('Annuler', 'cancel') });
+});
+
+bot.on('message:text', async (ctx, next) => {
+  if (!owner(ctx)) return next();
+  const d = drafts.get(String(ctx.from.id));
+  if (!d) return next();
+  if (d.step === 'caption' && !ctx.message.text.startsWith('/')) {
+    d.caption = ctx.message.text.slice(0, 1024);
+    d.step = 'when';
+    return ctx.reply('Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('Annuler', 'cancel') });
+  }
+  if (d.step === 'date') {
+    const m = ctx.message.text.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+([01]?\d|2[0-3]):([0-5]\d)$/);
+    if (!m) return ctx.reply('Format attendu : JJ/MM/AAAA HH:MM.');
+    const [, ds, ms, ys, hs, mins] = m;
+    // Africa/Brazzaville est UTC+1 : conversion explicite pour ne pas dépendre du fuseau du serveur Render.
+    const date = new Date(Date.UTC(Number(ys), Number(ms) - 1, Number(ds), Number(hs) - 1, Number(mins)));
+    const check = new Date(Date.UTC(Number(ys), Number(ms) - 1, Number(ds)));
+    if (check.getUTCFullYear() !== Number(ys) || check.getUTCMonth() !== Number(ms) - 1 || check.getUTCDate() !== Number(ds) || date.getTime() <= Date.now()) return ctx.reply('Date invalide ou déjà passée. Réessaie.');
+    drafts.delete(String(ctx.from.id));
+    await createAndPublish(d, date);
+    return ctx.reply(`🗓️ Diffusion programmée pour ${date.toLocaleString('fr-FR', { timeZone: TIMEZONE })}.`);
+  }
+  return next();
+});
+
+async function createAndPublish(d, scheduledAt) {
+  const row = await db.broadcast.create({ data: { ownerId: String(ownerId), sourceChat: d.sourceChat, messageIds: d.messageIds, channelIds: d.selected, caption: d.caption || null, scheduledAt, status: scheduledAt ? 'SCHEDULED' : 'PENDING' } });
+  if (!scheduledAt) await publish(row.id);
+}
+
+async function publish(broadcastId) {
+  const row = await db.broadcast.findUnique({ where: { id: broadcastId } });
+  if (!row || !['PENDING', 'SCHEDULED'].includes(row.status)) return;
+  await db.broadcast.update({ where: { id: row.id }, data: { status: 'PUBLISHING' } });
+  const results = [];
+  for (const channelId of row.channelIds) {
+    const channel = await db.channel.findUnique({ where: { id: channelId } });
     try {
-      for (const [i, messageId] of files.entries()) {
-        const numero = d.type === "hebdo" ? d.num : d.num + i;
-        const langue = d.lang === "VF+VOSTFR" ? ["VF", "VOSTFR"][i] : d.lang;
-        const caption = template.replace("{numero}", numero).replace("{langue}", langue).replace("{titre}", d.title);
-        await bot.api.copyMessage(id, OWNER_ID, messageId, { caption });
-        await new Promise((r) => setTimeout(r, 3100)); // limites de Telegram
+      for (let i = 0; i < row.messageIds.length; i++) {
+        const opts = i === 0 && row.caption ? { caption: row.caption } : {};
+        await bot.api.copyMessage(channelId, row.sourceChat, row.messageIds[i], opts);
+        await sleep(1200);
       }
-      if (sticker) await bot.api.sendSticker(id, sticker);
-      await bot.api.sendMessage(id, reaction);
-      ok++;
-      report.push(`✅ ${name}`);
-    } catch (e) {
-      report.push(`❌ ${name} : ${e.description ?? e.message}`);
+      results.push({ channelId, title: channel?.title || channelId, ok: true });
+    } catch (error) {
+      results.push({ channelId, title: channel?.title || channelId, ok: false, error: error.description || error.message });
     }
   }
-  await bot.api.sendMessage(OWNER_ID, report.join("\n"));
+  const successes = results.filter((x) => x.ok).length;
+  const status = successes === results.length ? 'PUBLISHED' : successes > 0 ? 'PARTIAL' : 'FAILED';
+  await db.broadcast.update({ where: { id: row.id }, data: { status, publishedAt: new Date(), results } });
+  const summary = results.map((r) => `${r.ok ? '✅' : '❌'} ${r.title}${r.error ? ` : ${r.error}` : ''}`).join('\n');
+  await bot.api.sendMessage(row.ownerId, `📊 Résultat de Rebecca\n${summary || 'Aucun canal.'}`);
 }
 
-bot.on("message:sticker", async (ctx) => {
-  const type = await get("await_sticker");
-  if (!type) return;
-  await set(`sticker_${type}`, ctx.message.sticker.file_id);
-  await set("await_sticker", "");
-  await ctx.reply("✅ Autocollant enregistré.");
-});
-
-bot.on(["message:video", "message:document"], async (ctx) => {
-  const d = await getDraft();
-  if (d?.step !== "files") return ctx.reply("Commence par /publier.");
-  d.files.push(ctx.message.message_id);
-  await saveDraft(d);
-  if (d.type === "hebdo") {
-    if (d.files.length < 2) return ctx.reply("Reçu 1/2.");
-    return askChannels(ctx, d);
-  }
-  await ctx.reply(`Reçu : ${d.files.length}`, { reply_markup: new InlineKeyboard().text("✔️ J'ai tout envoyé", "done") });
-});
-
-bot.on("message:text", async (ctx) => {
-  const d = await getDraft();
-  if (d?.step === "date") {
-    const m = ctx.message.text.trim().match(/^(\d{1,2})\/(\d{1,2})\s+([01]?\d|2[0-3])[:h]([0-5]\d)$/);
-    if (!m) return ctx.reply("Exemple : 28/12 18:30");
-    const [day, month, h, min] = m.slice(1).map(Number);
-    const local = localNow();
-    const t = new Date(local.getFullYear() + (month - 1 < local.getMonth() ? 1 : 0), month - 1, day, h, min);
-    if (t.getDate() !== day || t.getMonth() !== month - 1 || t <= local) return ctx.reply("Date invalide ou déjà passée.");
-    return schedule(ctx, d, Date.now() + (t - local));
-  }
-  if (d?.step !== "info") return ctx.reply("Tape /aide");
-  const [num, title = ""] = ctx.message.text.split("|").map((s) => s.trim());
-  if (!num || !Number.isInteger(Number(num))) return ctx.reply("Exemple : 5 ou 5 | Ma série");
-  await saveDraft({ ...d, title, num: Number(num), step: "files" });
-  await ctx.reply(d.type === "hebdo"
-    ? "Envoie les 2 fichiers (avec VF+VOSTFR : d'abord la VF)."
-    : "Envoie les fichiers dans l'ordre des épisodes.");
-});
-
-bot.catch((e) => console.error(e.error));
-
-// Vérifie le planning : publie à l'heure, rappelle le jour même s'il manque les fichiers
+let ticking = false;
 async function tick() {
-  if (!OWNER_ID) return;
-  for (const row of await jobs()) {
-    const job = JSON.parse(row.value);
-    if (job.at <= Date.now() && (await db.config.deleteMany({ where: { key: row.key } })).count) await publish(job);
-  }
-  const now = localNow(), today = now.toDateString();
-  const minutes = now.getHours() * 60 + now.getMinutes();
-  for (const p of await getPlan()) {
-    const [h, m] = p.hour.split(":").map(Number);
-    const late = minutes - (h * 60 + m);
-    const key = `reminded_${p.day}_${p.hour}_${p.note}`;
-    if (p.day !== DAYS[now.getDay()] || late < 0 || late > 60 || (await get(key)) === today) continue;
-    await set(key, today);
-    await bot.api.sendMessage(OWNER_ID, `⏰ Rappel : ${p.note}\n/publier`);
-  }
+  if (ticking) return;
+  ticking = true;
+  try {
+    const due = await db.broadcast.findMany({ where: { status: 'SCHEDULED', scheduledAt: { lte: new Date() } }, orderBy: { scheduledAt: 'asc' }, take: 5 });
+    for (const row of due) await publish(row.id);
+  } finally { ticking = false; }
 }
 
-const handle = webhookCallback(bot, "http", { secretToken: WEBHOOK_SECRET });
-createServer((req, res) => {
-  if (req.method === "POST" && req.url === "/webhook") return handle(req, res).catch(console.error);
-  res.end("Rebecca est en ligne");
-}).listen(PORT, async () => {
-  await bot.api.setWebhook(`${RENDER_EXTERNAL_URL}/webhook`, { secret_token: WEBHOOK_SECRET, max_connections: 1 });
-  setInterval(() => fetch(RENDER_EXTERNAL_URL).catch(console.error), 5 * 60 * 1000);
-  let busy = false;
-  setInterval(() => { if (busy) return; busy = true; tick().catch(console.error).finally(() => (busy = false)); }, 30 * 1000);
+bot.catch((err) => console.error('Erreur Telegram :', err.error));
+const handle = webhookCallback(bot, 'http', { secretToken: WEBHOOK_SECRET });
+const server = createServer(async (req, res) => {
+  if (req.method === 'POST' && req.url === '/webhook') {
+    try { await handle(req, res); } catch (e) { console.error(e); if (!res.headersSent) { res.statusCode = 500; res.end('Erreur webhook'); } }
+    return;
+  }
+  if (req.url === '/health') { res.writeHead(200); res.end('Rebecca est en ligne'); return; }
+  res.writeHead(200); res.end('Rebecca — bot de diffusion Telegram');
 });
+
+server.listen(Number(PORT), async () => {
+  try {
+    await bot.api.setWebhook(`${RENDER_EXTERNAL_URL.replace(/\/$/, '')}/webhook`, { secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'callback_query', 'my_chat_member'] });
+    console.log('Rebecca est en ligne.');
+    setInterval(() => tick().catch((e) => console.error('Erreur programmation :', e)), 15000);
+  } catch (e) { console.error('Initialisation webhook impossible :', e); process.exit(1); }
+});
+
+async function shutdown() { await bot.stop(); await db.$disconnect(); server.close(() => process.exit(0)); }
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
