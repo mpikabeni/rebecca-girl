@@ -37,11 +37,8 @@ bot.use(async (ctx, next) => {
 bot.command(["start", "aide"], (ctx) => ctx.reply(
 `Bonjour, je suis Rebecca 👋
 /publier : publier des épisodes
-/semaine : écrire ou modifier tout ton planning du lundi au vendredi
-/serie Nom | VF | lundi | 18:00 | 1 : ajouter ou modifier le planning
-/planning : voir le planning et les fichiers en attente
+/planning : voir ou écrire tes rappels de la semaine
 /attente : voir ou annuler les publications programmées
-/supprimer Nom : supprimer une série
 /canaux : voir les canaux
 /sticker hebdo ou /sticker fini : enregistrer l'autocollant
 /texte Ton message : texte pour encourager les réactions
@@ -58,24 +55,11 @@ function nextSlot(day, hour) {
   if (t <= local) t.setDate(t.getDate() + 7);
   return Date.now() + (t - local);
 }
-const queued = async (id) => JSON.parse(await get(`queue_${id}`, "null"));
-const unqueue = (id) => db.config.deleteMany({ where: { key: `queue_${id}` } });
 const fmt = (at) => new Date(at).toLocaleString("fr-FR", { timeZone: TIMEZONE, weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
 
-bot.command("serie", async (ctx) => {
-  const [name, lang = "", day = "", hour = "", num] = ctx.match.split("|").map((s) => s.trim());
-  const data = { lang: lang.toUpperCase(), day: day.toLowerCase(), hour };
-  if (num) data.next = Number(num);
-  if (!name || !LANGS.includes(data.lang) || !DAYS.includes(data.day) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hour) || (num && !Number.isInteger(data.next)))
-    return ctx.reply("Format : /serie Nom | VF, VOSTFR ou VF+VOSTFR | lundi | 18:00 | 1");
-  const s = await db.series.upsert({ where: { name }, update: data, create: { name, ...data } });
-  const job = await queued(s.id);
-  if (job?.planning) await set(`queue_${s.id}`, JSON.stringify({ ...job, lang: s.lang, num: s.next, at: nextSlot(s.day, s.hour) }));
-  await ctx.reply(`✅ ${name} : épisode ${s.next} ${s.lang}, chaque ${s.day} à ${s.hour}`);
-});
-async function schedule(ctx, d, at, planning = false) {
-  const key = d.type === "hebdo" ? `queue_${d.seriesId}` : `queue_f${Date.now()}`;
-  await set(key, JSON.stringify({ ...d, at, planning }));
+async function schedule(ctx, d, at) {
+  const key = `queue_${Date.now()}`;
+  await set(key, JSON.stringify({ ...d, at }));
   await saveDraft(null);
   await ctx.reply(`📦 Programmé : ${fmt(at)}. Ne supprime pas les fichiers de notre discussion.`);
 }
@@ -89,53 +73,25 @@ bot.command("attente", async (ctx) => {
       { reply_markup: new InlineKeyboard().text("❌ Annuler", `del:${row.key}`) });
   }
 });
-bot.command(["planning", "series"], async (ctx) => {
-  const list = await db.series.findMany();
-  list.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.hour.localeCompare(b.hour));
-  const lines = [];
-  for (const s of list) {
-    const job = await queued(s.id);
-    lines.push(`• ${s.day} ${s.hour} : ${s.name}, épisode ${s.next} ${s.lang}\n  ${job ? "📦 programmé " + fmt(job.at) : "⚠️ fichiers à envoyer"}`);
-  }
-  await ctx.reply(lines.join("\n") || "Planning vide.");
-});
-bot.command("supprimer", async (ctx) => {
-  const s = await db.series.findUnique({ where: { name: ctx.match.trim() } });
-  if (!s) return ctx.reply("Série introuvable.");
-  await unqueue(s.id);
-  await db.series.delete({ where: { id: s.id } });
-  await ctx.reply("Supprimée.");
-});
-bot.command("semaine", async (ctx) => {
+const getPlan = async () => JSON.parse(await get("plan", "[]"));
+bot.command("planning", async (ctx) => {
   const work = DAYS.slice(1, 6);
   if (!ctx.match.trim()) {
-    const list = await db.series.findMany();
-    list.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.hour.localeCompare(b.hour));
-    const text = list.map((s) => `${s.day} | ${s.hour} | ${s.name} | ${s.lang}`).join("\n")
-      || "lundi | 18:00 | Série A | VF\nmardi | 20:00 | Série B | VOSTFR";
-    return ctx.reply(`Copie, modifie et renvoie ce message :\n\n/semaine\n${text}`);
+    const text = (await getPlan()).map((p) => `${p.day} | ${p.hour} | ${p.note}`).join("\n")
+      || "lundi | 18:00 | Série A VF\nmardi | 20:00 | Série B VOSTFR";
+    return ctx.reply(`Copie, modifie et renvoie ce message :\n\n/planning\n${text}`);
   }
-  const rows = [], names = new Set();
+  const rows = [];
   for (const line of ctx.match.trim().split("\n").filter((l) => l.trim())) {
-    const [day = "", hour = "", name = "", lang = "", num] = line.split("|").map((v) => v.trim());
-    const row = { day: day.toLowerCase(), hour, name, lang: lang.toUpperCase() };
-    if (num) row.next = Number(num);
-    if (!work.includes(row.day) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hour) || !name || names.has(name)
-      || !LANGS.includes(row.lang) || (num && !Number.isInteger(row.next)))
-      return ctx.reply(`Ligne incorrecte ou nom répété, rien n'a changé :\n${line}`);
-    names.add(name);
+    const [day = "", hour = "", ...rest] = line.split("|").map((v) => v.trim());
+    const row = { day: day.toLowerCase(), hour, note: rest.join(" ") };
+    if (!work.includes(row.day) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hour) || !row.note)
+      return ctx.reply(`Ligne incorrecte, rien n'a changé :\n${line}`);
     rows.push(row);
   }
-  for (const old of await db.series.findMany({ where: { name: { notIn: [...names] } } })) {
-    await unqueue(old.id);
-    await db.series.delete({ where: { id: old.id } });
-  }
-  for (const row of rows) {
-    const s = await db.series.upsert({ where: { name: row.name }, update: row, create: row });
-    const job = await queued(s.id);
-    if (job) await set(`queue_${s.id}`, JSON.stringify({ ...job, lang: s.lang, num: s.next, at: job.planning ? nextSlot(s.day, s.hour) : job.at }));
-  }
-  await ctx.reply(`✅ Planning enregistré (${rows.length} séries). Vérifie avec /planning.`);
+  rows.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.hour.localeCompare(b.hour));
+  await set("plan", JSON.stringify(rows));
+  await ctx.reply(`✅ Planning enregistré : ${rows.length} rappel(s) chaque semaine.`);
 });
 bot.command("canaux", async (ctx) => {
   const list = await db.channel.findMany();
@@ -179,23 +135,13 @@ const askChannels = async (ctx, d) => {
 bot.on("callback_query:data", async (ctx) => {
   await ctx.answerCallbackQuery();
   const [action, value] = ctx.callbackQuery.data.split(":");
-  if (action === "type" && value === "hebdo") {
-    const kb = new InlineKeyboard();
-    for (const s of await db.series.findMany()) kb.text(`${s.name} (ép. ${s.next})`, `s:${s.id}`).row();
-    return ctx.reply(kb.inline_keyboard[0].length ? "Quelle série ?" : "Crée d'abord une série avec /serie", { reply_markup: kb });
-  }
-  if (action === "type") return ctx.reply("Quelle langue ?", { reply_markup: new InlineKeyboard()
-    .text("VF", "lang:VF").text("VOSTFR", "lang:VOSTFR") });
+  if (action === "type") { await saveDraft({ type: value, step: "lang", files: [] }); return ctx.reply("Quelle langue ?", { reply_markup: new InlineKeyboard()
+    .text("VF", "lang:VF").text("VOSTFR", "lang:VOSTFR").text("VF+VOSTFR", "lang:VF+VOSTFR") }); }
   if (action === "lang") {
-    await saveDraft({ type: "fini", lang: value, step: "info", files: [] });
-    return ctx.reply("Écris : Titre | numéro du premier épisode\nExemple : Ma série | 1");
-  }
-  if (action === "s") {
-    const s = await db.series.findUnique({ where: { id: Number(value) } });
-    if (!s) return;
-    await saveDraft({ type: "hebdo", seriesId: s.id, title: s.name, lang: s.lang, num: s.next, step: "files", files: [] });
-    const order = s.lang === "VF+VOSTFR" ? " (d'abord la VF, puis la VOSTFR)" : "";
-    return ctx.reply(`Envoie les 2 fichiers de l'épisode ${s.next}${order}.`);
+    const draft = await getDraft();
+    if (draft?.step !== "lang") return;
+    await saveDraft({ ...draft, lang: value, step: "info" });
+    return ctx.reply("Numéro de l'épisode ? (titre facultatif)\nExemple : 5 ou 5 | Ma série");
   }
   if (action === "del") {
     await db.config.deleteMany({ where: { key: value } });
@@ -215,13 +161,8 @@ bot.on("callback_query:data", async (ctx) => {
     }
     if (action === "now") {
       await saveDraft(null);
-      if (d.type === "hebdo") await unqueue(d.seriesId);
       await ctx.editMessageText("⏳ Publication en cours…");
       publish(d).catch(console.error);
-    }
-    if (action === "later" && d.type === "hebdo") {
-      const series = await db.series.findUnique({ where: { id: d.seriesId } });
-      if (series) await schedule(ctx, d, nextSlot(series.day, series.hour), true);
     }
     return;
   }
@@ -237,7 +178,6 @@ bot.on("callback_query:data", async (ctx) => {
     if (!d.selected.length) return ctx.reply("Choisis au moins un canal.");
     await saveDraft({ ...d, step: "when" });
     const kb = new InlineKeyboard().text("🚀 Maintenant", "now").row().text("📆 Choisir date et heure", "pick").row();
-    if (d.type === "hebdo") kb.text("🕒 Créneau du planning", "later").row();
     return ctx.editMessageText("Quand publier ?", { reply_markup: kb.text("❌ Annuler", "cancel") });
   }
 });
@@ -267,7 +207,6 @@ async function publish(d) {
       report.push(`❌ ${name} : ${e.description ?? e.message}`);
     }
   }
-  if (ok && d.type === "hebdo") await db.series.updateMany({ where: { id: d.seriesId }, data: { next: d.num + 1 } });
   await bot.api.sendMessage(OWNER_ID, report.join("\n"));
 }
 
@@ -303,10 +242,12 @@ bot.on("message:text", async (ctx) => {
     return schedule(ctx, d, Date.now() + (t - local));
   }
   if (d?.step !== "info") return ctx.reply("Tape /aide");
-  const [title, num] = ctx.message.text.split("|").map((s) => s.trim());
-  if (!title || !Number.isInteger(Number(num))) return ctx.reply("Exemple : Ma série | 1");
+  const [num, title = ""] = ctx.message.text.split("|").map((s) => s.trim());
+  if (!num || !Number.isInteger(Number(num))) return ctx.reply("Exemple : 5 ou 5 | Ma série");
   await saveDraft({ ...d, title, num: Number(num), step: "files" });
-  await ctx.reply("Envoie les fichiers dans l'ordre des épisodes.");
+  await ctx.reply(d.type === "hebdo"
+    ? "Envoie les 2 fichiers (avec VF+VOSTFR : d'abord la VF)."
+    : "Envoie les fichiers dans l'ordre des épisodes.");
 });
 
 bot.catch((e) => console.error(e.error));
@@ -314,17 +255,19 @@ bot.catch((e) => console.error(e.error));
 // Vérifie le planning : publie à l'heure, rappelle le jour même s'il manque les fichiers
 async function tick() {
   if (!OWNER_ID) return;
-  const now = localNow(), today = now.toDateString();
   for (const row of await jobs()) {
     const job = JSON.parse(row.value);
     if (job.at <= Date.now() && (await db.config.deleteMany({ where: { key: row.key } })).count) await publish(job);
   }
-  for (const s of await db.series.findMany()) {
-    const job = await queued(s.id);
-    if (!job && s.day === DAYS[now.getDay()] && now.getHours() >= 8 && (await get(`reminded_${s.id}`)) !== today) {
-      await set(`reminded_${s.id}`, today);
-      await bot.api.sendMessage(OWNER_ID, `⏰ ${s.name}, épisode ${s.next} ${s.lang} prévu à ${s.hour} : envoie les fichiers avec /publier`);
-    }
+  const now = localNow(), today = now.toDateString();
+  const minutes = now.getHours() * 60 + now.getMinutes();
+  for (const p of await getPlan()) {
+    const [h, m] = p.hour.split(":").map(Number);
+    const late = minutes - (h * 60 + m);
+    const key = `reminded_${p.day}_${p.hour}_${p.note}`;
+    if (p.day !== DAYS[now.getDay()] || late < 0 || late > 60 || (await get(key)) === today) continue;
+    await set(key, today);
+    await bot.api.sendMessage(OWNER_ID, `⏰ Rappel : ${p.note}\n/publier`);
   }
 }
 

@@ -13,22 +13,17 @@
    - `OWNER_ID` : ton identifiant (laisse vide au début, envoie /start au bot, puis ajoute-le)
    - `TIMEZONE` : facultatif (Africa/Brazzaville par défaut)
 6. Ajoute Rebecca comme **administrateur** de chaque canal, avec le droit de publier.
-7. Configure : `/sticker hebdo`, `/sticker fini`, `/texte ...`, `/serie Nom | VF | lundi | 18:00 | 1`, puis `/publier`.
+7. Configure : `/sticker hebdo`, `/sticker fini`, `/texte ...`, puis `/publier`.
 
-## Planning du lundi au vendredi
-Envoie tout le planning en un message (il remplace l'ancien, les numéros d'épisode des séries gardées sont conservés) :
+## Planning (rappels seulement)
+    /planning
+    lundi | 18:00 | Série A VF
+    mardi | 20:00 | Série B VOSTFR
 
-    /semaine
-    lundi | 18:00 | Série A | VF
-    mardi | 20:00 | Série B | VOSTFR
-
-`/semaine` seul affiche ton planning actuel à copier et modifier.
-- Ajouter ou modifier : `/serie Nom | VOSTFR | mardi | 20:30` (ajoute `| 5` pour changer le numéro).
-- Voir : `/planning`. Supprimer : `/supprimer Nom`.
-- Chaque semaine : `/publier`, envoie les 2 fichiers, choisis les canaux, puis « À l'heure du planning ».
+Rebecca te rappelle à l'heure indiquée, chaque semaine. `/planning` seul l'affiche pour le modifier.
 
 ## Moment de publication
-Après le choix des canaux : **Maintenant**, **Choisir date et heure** (ex. 28/12 18:30) ou **Créneau du planning** (hebdo).
+Après le choix des canaux : **Maintenant** ou **Choisir date et heure** (ex. 28/12 18:30).
 `/attente` permet de voir et d'annuler les publications programmées.
 
 ## Réveil du serveur
