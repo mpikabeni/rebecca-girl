@@ -45,3 +45,9 @@ Un invité peut diffuser uniquement vers les canaux qu'il a lui-même ajoutés, 
 - Les publications programmées sont enregistrées dans PostgreSQL et survivent à un redémarrage du service.
 - Le service Render doit rester actif pour exécuter les publications à l'heure prévue. Un service qui s'endort ou est suspendu ne peut pas publier pendant son arrêt.
 - Pour les très gros volumes, ajoute une file de travaux dédiée et un mécanisme de verrouillage distribué avant d'augmenter le nombre d'instances.
+
+## Utilisation actuelle
+Plus de commandes à part /start : envoie un contenu (texte, média, fichier, autocollant), choisis les canaux avec les boutons, puis envoie ou programme. La gestion des utilisateurs se fait par boutons. Les instructions par commandes ci-dessus sont obsolètes.
+
+## Discussion (Gemini)
+Dans Render, ajoute `GEMINI_API_KEY`. Variable facultative : `GEMINI_MODEL` (défaut `gemini-3.8-flash`).
