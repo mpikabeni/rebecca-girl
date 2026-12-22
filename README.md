@@ -1,6 +1,6 @@
 # Rebecca — Bot Telegram de diffusion multicanal
 
-Rebecca reçoit des vidéos, images, audios et documents dans une conversation privée, permet de sélectionner plusieurs canaux Telegram, puis publie immédiatement ou à une date programmée. Les canaux, brouillons de diffusion persistants et historiques sont gérés avec Prisma/PostgreSQL.
+Rebecca reçoit des textes formatés (gras, italique, liens et emoji personnalisés Premium), vidéos, images, audios et documents dans une conversation privée, permet de sélectionner plusieurs canaux Telegram, puis publie immédiatement ou à une date programmée. Les canaux, brouillons de diffusion persistants et historiques sont gérés avec Prisma/PostgreSQL.
 
 ## 1. Préparer Telegram
 1. Crée le bot avec [@BotFather](https://t.me/BotFather) et récupère son token.
@@ -25,10 +25,10 @@ Le service doit être joignable en HTTPS. Render doit utiliser le même PostgreS
 
 ## 3. Utilisation
 1. Envoie `/diffuser` à Rebecca.
-2. Envoie un ou plusieurs médias (vidéo, image, audio ou document).
+2. Envoie un ou plusieurs contenus : textes formatés, vidéos, images, audios ou documents. Les textes copiés conservent le formatage Telegram et les emoji Premium personnalisés (si ton compte peut les envoyer).
 3. Envoie `/terminer`.
 4. Sélectionne les canaux destinataires et appuie sur **Continuer**.
-5. Saisis une légende commune ou `/sanslegende`.
+5. Saisis une légende commune avec formatage Telegram ou `/sanslegende`. Pour un texte séparé, envoie-le pendant la collecte des fichiers : son formatage et ses emoji Premium seront conservés par copie Telegram.
 6. Choisis **Maintenant** ou **Programmer**, puis indique `JJ/MM/AAAA HH:MM` (heure de Brazzaville).
 
 Commandes : `/start`, `/aide`, `/diffuser`, `/terminer`, `/annuler`, `/canaux`, `/programmees`, `/historique`.

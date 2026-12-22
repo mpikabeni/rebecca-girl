@@ -15,8 +15,9 @@ const drafts = new Map();
 const PAGE_SIZE = 8;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const owner = (ctx) => ownerId && String(ctx.from?.id) === String(ownerId);
-const mediaMessage = (m) => Boolean(m.video || m.document || m.photo || m.audio || m.animation || m.voice || m.video_note);
-const fileLabel = (m) => m.video ? 'Vidéo' : m.document ? `Document${m.document.file_name ? ` : ${m.document.file_name}` : ''}` : m.photo ? 'Image' : m.audio ? 'Audio' : m.animation ? 'Animation' : m.voice ? 'Message vocal' : m.video_note ? 'Vidéo ronde' : 'Message';
+// Les messages texte sont aussi acceptés : copyMessage conserve leurs entités Telegram (gras, italique, liens et emoji personnalisés Premium).
+const mediaMessage = (m) => Boolean(m.text || m.video || m.document || m.photo || m.audio || m.animation || m.voice || m.video_note);
+const fileLabel = (m) => m.text ? 'Texte formaté' : m.video ? 'Vidéo' : m.document ? `Document${m.document.file_name ? ` : ${m.document.file_name}` : ''}` : m.photo ? 'Image' : m.audio ? 'Audio' : m.animation ? 'Animation' : m.voice ? 'Message vocal' : m.video_note ? 'Vidéo ronde' : 'Message';
 
 const mainMenu = () => new InlineKeyboard()
   .text('📤 Nouvelle diffusion', 'new').row()
@@ -78,8 +79,8 @@ function channelKeyboard(selected, page = 0) {
 
 bot.command('diffuser', async (ctx) => {
   if (!owner(ctx)) return;
-  drafts.set(String(ctx.from.id), { step: 'files', sourceChat: String(ctx.chat.id), messageIds: [], selected: [], caption: '' });
-  await ctx.reply('📥 Envoie maintenant tes vidéos, images, audios ou documents. Tu peux en envoyer plusieurs. Quand tu as terminé, tape /terminer.');
+  drafts.set(String(ctx.from.id), { step: 'files', sourceChat: String(ctx.chat.id), messageIds: [], selected: [], caption: '', captionEntities: [] });
+  await ctx.reply('📥 Envoie maintenant tes textes (gras, liens, emojis Premium), vidéos, images, audios ou documents. Tu peux en envoyer plusieurs. Quand tu as terminé, tape /terminer.');
 });
 bot.command('publier', async (ctx) => {
   if (!owner(ctx)) return;
@@ -116,7 +117,7 @@ bot.on('message', async (ctx, next) => {
   if (!owner(ctx) || ctx.chat.type !== 'private') return next();
   const d = drafts.get(String(ctx.from.id));
   if (!d || d.step !== 'files' || !ctx.message || ctx.message.text?.startsWith('/')) return next();
-  if (!mediaMessage(ctx.message)) return ctx.reply('Type non pris en charge. Envoie une vidéo, une image, un audio ou un document.');
+  if (!mediaMessage(ctx.message)) return ctx.reply('Type non pris en charge. Envoie un texte, une vidéo, une image, un audio ou un document.');
   d.messageIds.push(ctx.message.message_id);
   await ctx.reply(`✅ ${fileLabel(ctx.message)} reçu (${d.messageIds.length}). Envoie les autres fichiers ou tape /terminer.`);
 });
@@ -143,7 +144,7 @@ bot.on('callback_query:data', async (ctx) => {
   if (action === 'choose_time' && d?.step === 'channels') {
     if (!d.selected.length) return ctx.answerCallbackQuery({ text: 'Sélectionne au moins un canal.', show_alert: true });
     d.step = 'caption';
-    return ctx.editMessageText('✍️ Envoie maintenant une légende commune à tous les fichiers, ou tape /sanslegende.');
+    return ctx.editMessageText('✍️ Envoie une légende commune (tu peux utiliser le gras et les emojis Premium), ou tape /sanslegende. Pour publier un texte séparé avec son formatage, envoie-le pendant la collecte des fichiers avant /terminer.');
   }
   if (action === 'now' && d?.step === 'when') {
     drafts.delete(id);
@@ -177,6 +178,7 @@ bot.on('message:text', async (ctx, next) => {
   if (!d) return next();
   if (d.step === 'caption' && !ctx.message.text.startsWith('/')) {
     d.caption = ctx.message.text.slice(0, 1024);
+    d.captionEntities = (ctx.message.entities || []).filter((e) => e.offset + e.length <= d.caption.length);
     d.step = 'when';
     return ctx.reply('Quand publier ?', { reply_markup: new InlineKeyboard().text('🚀 Maintenant', 'now').row().text('📅 Programmer', 'schedule').row().text('Annuler', 'cancel') });
   }
@@ -196,7 +198,7 @@ bot.on('message:text', async (ctx, next) => {
 });
 
 async function createAndPublish(d, scheduledAt) {
-  const row = await db.broadcast.create({ data: { ownerId: String(ownerId), sourceChat: d.sourceChat, messageIds: d.messageIds, channelIds: d.selected, caption: d.caption || null, scheduledAt, status: scheduledAt ? 'SCHEDULED' : 'PENDING' } });
+  const row = await db.broadcast.create({ data: { ownerId: String(ownerId), sourceChat: d.sourceChat, messageIds: d.messageIds, channelIds: d.selected, caption: d.caption || null, captionEntities: d.captionEntities || [], scheduledAt, status: scheduledAt ? 'SCHEDULED' : 'PENDING' } });
   if (!scheduledAt) await publish(row.id);
 }
 
@@ -209,7 +211,7 @@ async function publish(broadcastId) {
     const channel = await db.channel.findUnique({ where: { id: channelId } });
     try {
       for (let i = 0; i < row.messageIds.length; i++) {
-        const opts = i === 0 && row.caption ? { caption: row.caption } : {};
+        const opts = i === 0 && row.caption ? { caption: row.caption, caption_entities: row.captionEntities || [] } : {};
         await bot.api.copyMessage(channelId, row.sourceChat, row.messageIds[i], opts);
         await sleep(1200);
       }
