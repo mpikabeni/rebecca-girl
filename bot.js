@@ -47,30 +47,40 @@ const whenKeyboard = () => keyboard([btn('🚀 Envoyer maintenant', 'now', 'succ
 const waitingId = new Set(); // propriétaire en train d'ajouter un utilisateur
 
 // Discussion avec Mistral : activée par bouton, pour ne pas confondre avec un contenu à diffuser.
-const { MISTRAL_API_KEY, MISTRAL_MODEL = 'mistral-small-latest' } = process.env;
+const { GROQ_API_KEY, MISTRAL_API_KEY, MISTRAL_MODEL = 'mistral-small-latest' } = process.env;
+const AI_KEY = GROQ_API_KEY || MISTRAL_API_KEY;
 const chats = new Map(); // identifiant -> historique (effacé au redémarrage)
 const PERSONA = 'Tu es Rebecca, l’assistante de ce bot Telegram. Réponds dans la langue de la personne, avec un ton chaleureux, naturel et humain : phrases courtes et terminées, quelques emojis, sans Markdown. Si on te demande sincèrement si tu es humaine, dis honnêtement que tu es une IA.';
 const exitChat = () => keyboard([btn('🚪 Quitter la discussion', 'home', 'danger')]);
 
-async function askMistral(contents) {
+// Essaie chaque service disponible à tour de rôle : si l'un est à sa limite, le suivant répond.
+const PROVIDERS = [
+  ...['openai/gpt-oss-120b', 'openai/gpt-oss-20b'].map((model) => ({ url: 'https://api.groq.com/openai/v1/chat/completions', key: GROQ_API_KEY, model })),
+  { url: 'https://api.mistral.ai/v1/chat/completions', key: MISTRAL_API_KEY, model: MISTRAL_MODEL },
+].filter((p) => p.key);
+
+async function askAI(contents) {
   const messages = [{ role: 'system', content: PERSONA }, ...contents.map((c) => ({ role: c.role === 'model' ? 'assistant' : 'user', content: c.parts.map((p) => p.text).join('') }))];
-  let res;
-  // Limite atteinte (429) : on attend puis on réessaie.
-  for (let attempt = 0; ; attempt++) {
-    res = await fetch('https://api.mistral.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${MISTRAL_API_KEY}` },
-      body: JSON.stringify({ model: MISTRAL_MODEL, messages }),
-      signal: AbortSignal.timeout(45000),
-    });
-    if (res.status !== 429 || attempt >= 3) break;
-    await sleep((Number(res.headers?.get('retry-after')) || 2 ** (attempt + 1)) * 1000);
+  let lastError = new Error('Aucune clé API configurée');
+  for (const p of PROVIDERS) {
+    try {
+      const res = await fetch(p.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.key}` },
+        body: JSON.stringify({ model: p.model, messages }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(`${res.status} ${data.error?.message || data.message || data.detail || ''}`);
+      const answer = data.choices?.[0]?.message?.content?.trim();
+      if (!answer) throw new Error('Réponse vide');
+      return answer;
+    } catch (e) {
+      lastError = e;
+      console.log(`IA : échec de ${p.model} (${e.message}).`);
+    }
   }
-  const data = await res.json();
-  if (!res.ok) throw new Error(`${res.status} ${data.message || data.detail || ''}`);
-  const answer = data.choices?.[0]?.message?.content?.trim();
-  if (!answer) throw new Error('Réponse vide');
-  return answer;
+  throw lastError;
 }
 
 // Messages publiés par le bot dans les canaux : on répond seulement aux réponses à ceux-là.
@@ -95,7 +105,7 @@ async function replyInChannel(post) {
   if (!channel || (holder && holder !== String(ownerId) && !guests.has(holder))) return console.log('Canal : réponse ignorée, canal non enregistré ou accès retiré.');
   const context = target.text || target.caption;
   const prompt = context ? `Message que tu as publié dans le canal : « ${context} »\nRéponse d’un administrateur : ${post.text}` : post.text;
-  const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
+  const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
   const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_parameters: { message_id: post.message_id } });
   await remember(chatId, [sent.message_id]);
 }
@@ -104,12 +114,12 @@ async function talk(chatId, history, text) {
   await bot.api.sendChatAction(chatId, 'typing').catch(() => {});
   const contents = [...history, { role: 'user', parts: [{ text }] }];
   try {
-    const answer = await askMistral(contents);
+    const answer = await askAI(contents);
     history.push({ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: answer }] });
     history.splice(0, Math.max(0, history.length - 20));
     await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_markup: exitChat() });
   } catch (e) {
-    console.error('Erreur Mistral :', e.message);
+    console.error('Erreur IA :', e.message);
     await bot.api.sendMessage(chatId, '😕 Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.', { reply_markup: exitChat() }).catch(() => {});
   }
 }
@@ -132,7 +142,7 @@ bot.command('start', async (ctx) => {
 bot.on('channel_post:text', (ctx) => {
   if (!ctx.channelPost.reply_to_message) return;
   console.log('Canal : réponse reçue.');
-  if (!MISTRAL_API_KEY) return console.log('Canal : MISTRAL_API_KEY manquante dans Render.');
+  if (!AI_KEY) return console.log('Canal : GROQ_API_KEY manquante dans Render.');
   replyInChannel(ctx.channelPost).catch((e) => console.error('Réponse canal impossible :', e.message));
 });
 
@@ -153,12 +163,12 @@ async function replyInComments(msg, botId) {
   }
   const context = target.text || target.caption;
   const prompt = context ? `Message auquel on répond : « ${context} »\nRéponse d’un administrateur : ${msg.text}` : msg.text;
-  const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
+  const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
   await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { reply_parameters: { message_id: msg.message_id } });
 }
 bot.on('message:text', (ctx, next) => {
   if (ctx.chat.type !== 'supergroup') return next();
-  if (!ctx.message.reply_to_message || !MISTRAL_API_KEY) return;
+  if (!ctx.message.reply_to_message || !AI_KEY) return;
   replyInComments(ctx.message, ctx.me.id).catch((e) => console.error('Réponse commentaire impossible :', e.message));
 });
 
@@ -302,7 +312,7 @@ bot.on('callback_query:data', async (ctx) => {
   waitingId.delete(id);
   if (action !== 'chat') chats.delete(id);
   if (action === 'chat') {
-    if (!MISTRAL_API_KEY) return ctx.reply('⚠️ La discussion n’est pas encore configurée (MISTRAL_API_KEY manquante).', { reply_markup: keyboard(HOME) });
+    if (!AI_KEY) return ctx.reply('⚠️ La discussion n’est pas encore configurée (GROQ_API_KEY manquante).', { reply_markup: keyboard(HOME) });
     drafts.delete(id);
     chats.set(id, []);
     return ctx.reply('💬 Coucou ! Je t’écoute 😊', { reply_markup: exitChat() });
