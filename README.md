@@ -33,6 +33,13 @@ Le service doit être joignable en HTTPS. Render doit utiliser le même PostgreS
 
 Commandes : `/start`, `/aide`, `/diffuser`, `/terminer`, `/annuler`, `/canaux`, `/programmees`, `/historique`.
 
+## 4. Donner accès à un autre utilisateur
+1. La personne ouvre Rebecca et envoie `/id`.
+2. Tu envoies `/ajouter 123456789 Prénom` (avec son identifiant).
+3. `/utilisateurs` liste les accès, `/retirer 123456789` en supprime un.
+
+Un invité peut diffuser vers tous les canaux connectés, mais ne voit et n'annule que ses propres diffusions. Seul le propriétaire gère les accès.
+
 ## Notes
 - Rebecca copie les messages depuis ta conversation privée : les médias restent dans Telegram, ils ne sont pas téléchargés sur le disque Render.
 - Les publications programmées sont enregistrées dans PostgreSQL et survivent à un redémarrage du service.
