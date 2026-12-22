@@ -67,13 +67,22 @@ async function askGemini(contents) {
 }
 
 // Messages publiés par le bot dans les canaux : on répond seulement aux réponses à ceux-là.
-const remember = (chatId, ids) => db.botPost.createMany({ data: ids.map((m) => ({ key: `${chatId}:${m}` })), skipDuplicates: true })
-  .catch((e) => console.error('Mémorisation impossible :', e.message));
+// Requêtes SQL directes : fonctionne même si le client Prisma n'a pas été régénéré avec la table BotPost.
+const ensureBotPosts = () => db.$executeRaw`CREATE TABLE IF NOT EXISTS "BotPost" ("key" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "BotPost_pkey" PRIMARY KEY ("key"))`;
+async function remember(chatId, ids) {
+  try {
+    for (const m of ids) await db.$executeRaw`INSERT INTO "BotPost" ("key") VALUES (${`${chatId}:${m}`}) ON CONFLICT ("key") DO NOTHING`;
+  } catch (e) { console.error('Mémorisation impossible :', e.message); }
+}
+async function isBotPost(chatId, messageId) {
+  const rows = await db.$queryRaw`SELECT 1 FROM "BotPost" WHERE "key" = ${`${chatId}:${messageId}`}`;
+  return rows.length > 0;
+}
 
 async function replyInChannel(post) {
   const chatId = String(post.chat.id);
   const target = post.reply_to_message;
-  if (!(await db.botPost.findUnique({ where: { key: `${chatId}:${target.message_id}` } }))) return;
+  if (!(await isBotPost(chatId, target.message_id))) return;
   const channel = await db.channel.findUnique({ where: { id: chatId } });
   const holder = channel?.addedBy;
   if (!channel || (holder && holder !== String(ownerId) && !guests.has(holder))) return; // accès retiré
@@ -448,6 +457,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(Number(PORT), async () => {
   try {
+    await ensureBotPosts();
     if (!ownerId) ownerId = (await db.config.findUnique({ where: { key: 'ownerId' } }))?.value || null;
     for (const u of await db.access.findMany()) guests.add(u.id);
     await bot.api.setWebhook(`${RENDER_EXTERNAL_URL.replace(/\/$/, '')}/webhook`, { secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'channel_post', 'callback_query', 'my_chat_member'] });
