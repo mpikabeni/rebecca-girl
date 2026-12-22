@@ -1,18 +1,39 @@
 generator client {
   provider = "prisma-client-js"
 }
+
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
 model Config {
   key   String @id
   value String
 }
+
 model Channel {
-  id    String @id
-  title String
+  id        String   @id
+  title     String
+  username  String?
+  addedAt   DateTime @default(now())
 }
+
+model Broadcast {
+  id          String   @id @default(cuid())
+  ownerId     String
+  sourceChat  String
+  messageIds  Json
+  channelIds  Json
+  caption     String?
+  scheduledAt DateTime?
+  status      String   @default("PENDING")
+  createdAt   DateTime @default(now())
+  publishedAt DateTime?
+  results     Json?
+}
+
+// Conservé pour éviter de supprimer les données de l'ancien planning Rebecca.
 model Series {
   id   Int    @id @default(autoincrement())
   name String @unique
