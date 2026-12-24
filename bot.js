@@ -20,7 +20,7 @@ bot.api.config.use((prev, method, payload, signal) => {
 });
 let ownerId = ENV_OWNER_ID || null;
 const drafts = new Map();
-const PAGE_SIZE = 8;
+const MAX_PER_MESSAGE = 80; // Telegram limite le nombre de boutons par message (environ 100)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const CONCURRENCY = 15; // canaux servis en parallèle
 const GAP_MS = 40; // environ 25 messages/seconde au total, sous la limite de Telegram
@@ -47,52 +47,24 @@ const whenKeyboard = () => keyboard([btn('🚀 Envoyer maintenant', 'now', 'succ
 const waitingId = new Set(); // propriétaire en train d'ajouter un utilisateur
 
 // Discussion avec Mistral : activée par bouton, pour ne pas confondre avec un contenu à diffuser.
-const { GROQ_API_KEY, MISTRAL_API_KEY, MISTRAL_MODEL = 'mistral-small-latest' } = process.env;
-const AI_KEY = GROQ_API_KEY || MISTRAL_API_KEY;
+const { MISTRAL_API_KEY, MISTRAL_MODEL = 'mistral-small-latest' } = process.env;
 const chats = new Map(); // identifiant -> historique (effacé au redémarrage)
-const PERSONA = `Tu es Rebecca, et tu écris comme une jeune femme chaleureuse qui discute sur Telegram.
-- Réponds dans la langue de la personne, avec des mots simples et familiers, au féminin.
-- Fais court : une à trois phrases terminées, comme un vrai message.
-- Réagis d'abord à ce qu'on te dit, avec de la personnalité et un peu d'humour. Ne pose pas une question à chaque fois.
-- Un emoji de temps en temps, pas plus. Pas de listes, pas de titres, pas de Markdown.
-- Évite les formules d'assistant comme « Comment puis-je vous aider ? » ou « N'hésitez pas ».
-- N'invente pas de faits sur le canal. Si on te demande sincèrement si tu es humaine ou un robot, dis honnêtement que tu es une IA.`;
+const PERSONA = 'Tu es Rebecca, l’assistante de ce bot Telegram. Réponds dans la langue de la personne, avec un ton chaleureux, naturel et humain : phrases courtes et terminées, quelques emojis, sans Markdown. Si on te demande sincèrement si tu es humaine, dis honnêtement que tu es une IA.';
 const exitChat = () => keyboard([btn('🚪 Quitter la discussion', 'home', 'danger')]);
 
-// Essaie chaque service disponible à tour de rôle : si l'un est à sa limite, le suivant répond.
-const PROVIDERS = [
-  ...['openai/gpt-oss-120b', 'openai/gpt-oss-20b'].map((model) => ({ url: 'https://api.groq.com/openai/v1/chat/completions', key: GROQ_API_KEY, model })),
-  { url: 'https://api.mistral.ai/v1/chat/completions', key: MISTRAL_API_KEY, model: MISTRAL_MODEL },
-].filter((p) => p.key);
-
-// « Rebecca écrit… » pendant un court instant, selon la longueur de la réponse.
-async function typing(chatId, text) {
-  await bot.api.sendChatAction(chatId, 'typing').catch(() => {});
-  await sleep(Math.min(4000, 600 + text.length * 25));
-}
-
-async function askAI(contents) {
+async function askMistral(contents) {
   const messages = [{ role: 'system', content: PERSONA }, ...contents.map((c) => ({ role: c.role === 'model' ? 'assistant' : 'user', content: c.parts.map((p) => p.text).join('') }))];
-  let lastError = new Error('Aucune clé API configurée');
-  for (const p of PROVIDERS) {
-    try {
-      const res = await fetch(p.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.key}` },
-        body: JSON.stringify({ model: p.model, messages, temperature: 0.8 }),
-        signal: AbortSignal.timeout(30000),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(`${res.status} ${data.error?.message || data.message || data.detail || ''}`);
-      const answer = data.choices?.[0]?.message?.content?.trim();
-      if (!answer) throw new Error('Réponse vide');
-      return answer;
-    } catch (e) {
-      lastError = e;
-      console.log(`IA : échec de ${p.model} (${e.message}).`);
-    }
-  }
-  throw lastError;
+  const res = await fetch('https://api.mistral.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${MISTRAL_API_KEY}` },
+    body: JSON.stringify({ model: MISTRAL_MODEL, messages }),
+    signal: AbortSignal.timeout(45000),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(`${res.status} ${data.message || data.detail || ''}`);
+  const answer = data.choices?.[0]?.message?.content?.trim();
+  if (!answer) throw new Error('Réponse vide');
+  return answer;
 }
 
 // Messages publiés par le bot dans les canaux : on répond seulement aux réponses à ceux-là.
@@ -117,9 +89,8 @@ async function replyInChannel(post) {
   if (!channel || (holder && holder !== String(ownerId) && !guests.has(holder))) return console.log('Canal : réponse ignorée, canal non enregistré ou accès retiré.');
   const context = target.text || target.caption;
   const prompt = context ? `Message que tu as publié dans le canal : « ${context} »\nRéponse d’un administrateur : ${post.text}` : post.text;
-  const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
-  await typing(chatId, answer);
-  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: post.message_id } });
+  const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
+  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_parameters: { message_id: post.message_id } });
   await remember(chatId, [sent.message_id]);
 }
 
@@ -127,13 +98,12 @@ async function talk(chatId, history, text) {
   await bot.api.sendChatAction(chatId, 'typing').catch(() => {});
   const contents = [...history, { role: 'user', parts: [{ text }] }];
   try {
-    const answer = await askAI(contents);
+    const answer = await askMistral(contents);
     history.push({ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: answer }] });
     history.splice(0, Math.max(0, history.length - 20));
-    await typing(chatId, answer);
-    await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_markup: exitChat() });
+    await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_markup: exitChat() });
   } catch (e) {
-    console.error('Erreur IA :', e.message);
+    console.error('Erreur Mistral :', e.message);
     await bot.api.sendMessage(chatId, '😕 Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.', { reply_markup: exitChat() }).catch(() => {});
   }
 }
@@ -156,7 +126,7 @@ bot.command('start', async (ctx) => {
 bot.on('channel_post:text', (ctx) => {
   if (!ctx.channelPost.reply_to_message) return;
   console.log('Canal : réponse reçue.');
-  if (!AI_KEY) return console.log('Canal : GROQ_API_KEY manquante dans Render.');
+  if (!MISTRAL_API_KEY) return console.log('Canal : MISTRAL_API_KEY manquante dans Render.');
   replyInChannel(ctx.channelPost).catch((e) => console.error('Réponse canal impossible :', e.message));
 });
 
@@ -177,13 +147,12 @@ async function replyInComments(msg, botId) {
   }
   const context = target.text || target.caption;
   const prompt = context ? `Message auquel on répond : « ${context} »\nRéponse d’un administrateur : ${msg.text}` : msg.text;
-  const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
-  await typing(msg.chat.id, answer);
-  await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: msg.message_id } });
+  const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
+  await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { reply_parameters: { message_id: msg.message_id } });
 }
 bot.on('message:text', (ctx, next) => {
   if (ctx.chat.type !== 'supergroup') return next();
-  if (!ctx.message.reply_to_message || !AI_KEY) return;
+  if (!ctx.message.reply_to_message || !MISTRAL_API_KEY) return;
   replyInComments(ctx.message, ctx.me.id).catch((e) => console.error('Réponse commentaire impossible :', e.message));
 });
 
@@ -228,34 +197,69 @@ async function listChannels(userId) {
   const where = String(userId) === String(ownerId) ? { OR: [{ addedBy: null }, { addedBy: String(userId) }] } : { addedBy: String(userId) };
   return db.channel.findMany({ where, orderBy: { title: 'asc' } });
 }
-function channelKeyboard(userId, selected, page = 0) {
-  return async () => {
-    const all = await listChannels(userId);
-    const rows = all.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map((c) => {
-      const on = selected.includes(c.id);
-      return [btn(`${on ? '✅' : '▫️'} ${(c.title || c.id).slice(0, 35)}`, `toggle:${c.id}:${page}`, on ? 'success' : 'primary')];
-    });
-    const nav = [];
-    if (page > 0) nav.push(btn('⬅️', `page:${page - 1}`));
-    if ((page + 1) * PAGE_SIZE < all.length) nav.push(btn('➡️', `page:${page + 1}`));
-    if (nav.length) rows.push(nav);
-    if (all.length) rows.push([btn('☑️ Tout', 'selectall'), btn('🧹 Vider', 'clear', 'danger')], [btn(`Continuer ➡️ (${selected.length}/${all.length})`, 'choose_time', 'success')]);
-    rows.push([btn('❌ Annuler', 'cancel', 'danger')]);
-    return keyboard(...rows);
-  };
+// Suggestion de canal d'après le nom du fichier.
+const IGNORED = new Set(['le', 'la', 'les', 'de', 'des', 'du', 'un', 'une', 'et', 'en', 'the', 'of', 'and', 'canal', 'chaine', 'channel', 'officiel', 'official', 'mp4', 'mkv', 'avi', 'mov', 'mp3', 'pdf', 'zip', 'rar', 'apk', 'jpg', 'png', 'docx']);
+// NFKD ramène aussi les polices « stylées » (𝗙𝗶𝗹𝗺𝘀) à des lettres normales.
+const words = (text) => (String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
+  .filter((w) => w.length > 1 && !/^\d+$/.test(w) && !IGNORED.has(w));
+const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
+
+function suggestChannels(channels, fileNames) {
+  const fileWords = words(fileNames.join(' '));
+  if (!fileWords.length) return [];
+  const glued = fileWords.join('');
+  const list = channels.map((c) => ({ id: c.id, words: [...new Set(words(c.title))] }));
+  const scored = list.map((c) => {
+    // Un mot présent dans beaucoup de titres compte moins qu'un mot propre à un seul canal.
+    let score = c.words.filter((w) => fileWords.some((f) => sameWord(w, f)))
+      .reduce((sum, w) => sum + 1 / list.filter((x) => x.words.includes(w)).length, 0);
+    const title = c.words.join('');
+    if (title.length >= 4 && glued.includes(title)) score += 1; // titre entier retrouvé, même collé
+    return { id: c.id, score };
+  }).filter((c) => c.score > 0).sort((a, b) => b.score - a.score);
+  // Seulement les meilleurs résultats, 3 au maximum.
+  return scored.filter((c) => c.score >= scored[0].score * 0.75).slice(0, 3).map((c) => c.id);
 }
 
-// Un seul message de destination, même si plusieurs fichiers arrivent ensemble.
+// Tous les canaux d'un coup, suggestions en tête. Un clavier par tranche de 80 boutons.
+async function channelKeyboards(userId, d) {
+  const all = await listChannels(userId);
+  const suggested = suggestChannels(all, d.fileNames);
+  const ordered = [...suggested.map((cid) => all.find((c) => c.id === cid)), ...all.filter((c) => !suggested.includes(c.id))];
+  const rows = ordered.map((c) => {
+    const on = d.selected.includes(c.id);
+    const star = suggested.includes(c.id) ? '⭐ ' : '';
+    return [btn(`${on ? '✅' : '▫️'} ${star}${[...(c.title || c.id)].slice(0, 35).join('')}`, `toggle:${c.id}`, on ? 'success' : 'primary')];
+  });
+  const chunks = [];
+  for (let i = 0; i < rows.length; i += MAX_PER_MESSAGE) chunks.push(rows.slice(i, i + MAX_PER_MESSAGE));
+  if (!chunks.length) chunks.push([]);
+  const last = chunks[chunks.length - 1];
+  if (all.length) last.push([btn('☑️ Tout', 'selectall'), btn('🧹 Vider', 'clear', 'danger')], [btn(`Continuer ➡️ (${d.selected.length}/${all.length})`, 'choose_time', 'success')]);
+  last.push([btn('❌ Annuler', 'cancel', 'danger')]);
+  return { keyboards: chunks.map((c) => keyboard(...c)), total: all.length, suggestions: ordered.slice(0, suggested.length).map((c) => c.title || c.id) };
+}
+
+async function deletePickers(chatId, d, keepId) {
+  const ids = d.pickerIds.filter((x) => x !== keepId);
+  d.pickerIds = [];
+  for (const messageId of ids) await bot.api.deleteMessage(chatId, messageId).catch(() => {});
+}
+
+// Une seule liste de destinations, même si plusieurs fichiers arrivent ensemble.
 function askDestination(chatId, userId, d) {
   clearTimeout(d.timer);
   d.timer = setTimeout(async () => {
     try {
       if (drafts.get(userId) !== d || d.step !== 'channels') return;
-      if (d.pickerId) await bot.api.deleteMessage(chatId, d.pickerId).catch(() => {});
-      const count = (await listChannels(userId)).length;
-      const text = count ? `📡 Choisis les destinations.\n📦 Éléments reçus : ${d.messageIds.length}` : '📭 Aucun canal. Ajoute le bot comme administrateur de ton canal, puis renvoie un élément.';
-      const sent = await bot.api.sendMessage(chatId, text, { reply_markup: await channelKeyboard(userId, d.selected)() });
-      d.pickerId = sent.message_id;
+      await deletePickers(chatId, d);
+      const { keyboards, total, suggestions } = await channelKeyboards(userId, d);
+      const hint = suggestions.length ? `\n⭐ Suggestion : ${suggestions.join(', ')}` : '';
+      const text = total ? `📡 Choisis les destinations.\n📦 Éléments reçus : ${d.messageIds.length}${hint}` : '📭 Aucun canal. Ajoute le bot comme administrateur de ton canal, puis renvoie un élément.';
+      for (let i = 0; i < keyboards.length; i++) {
+        const sent = await bot.api.sendMessage(chatId, i ? '📡 Suite des canaux' : text, { reply_markup: keyboards[i] });
+        d.pickerIds.push(sent.message_id);
+      }
     } catch (e) { console.error('Erreur destinations :', e.message); }
   }, 1200);
 }
@@ -308,31 +312,39 @@ bot.on('message', async (ctx) => {
 
   if (!mediaMessage(msg)) return ctx.reply('🚫 Type non pris en charge.');
   if (!d) {
-    d = { sourceChat: String(ctx.chat.id), messageIds: [], selected: [] };
+    d = { sourceChat: String(ctx.chat.id), messageIds: [], selected: [], fileNames: [], pickerIds: [] };
     drafts.set(id, d);
   }
   d.step = 'channels';
   d.messageIds.push(msg.message_id);
+  // Nom du fichier, ou à défaut la légende (les photos n'ont pas de nom).
+  const fileName = (msg.document || msg.video || msg.audio || msg.animation)?.file_name || msg.audio?.title || msg.caption;
+  if (fileName) d.fileNames.push(fileName);
   askDestination(ctx.chat.id, id, d);
 });
 
 bot.on('callback_query:data', async (ctx) => {
   if (!allowed(ctx)) return;
-  const [action, value, pageArg] = ctx.callbackQuery.data.split(':');
+  const [action, value] = ctx.callbackQuery.data.split(':');
   const id = String(ctx.from.id);
   const d = drafts.get(id);
   if (action === 'choose_time' && d?.step === 'channels' && !d.selected.length) return ctx.answerCallbackQuery({ text: 'Sélectionne au moins un canal.', show_alert: true });
-  if (['toggle', 'page', 'selectall', 'clear', 'choose_time'].includes(action) && d?.step !== 'channels') return ctx.answerCallbackQuery({ text: 'Ce menu a expiré. Renvoie ton contenu.', show_alert: true });
+  if (['toggle', 'selectall', 'clear', 'choose_time'].includes(action) && d?.step !== 'channels') return ctx.answerCallbackQuery({ text: 'Ce menu a expiré. Renvoie ton contenu.', show_alert: true });
   await ctx.answerCallbackQuery();
   waitingId.delete(id);
   if (action !== 'chat') chats.delete(id);
   if (action === 'chat') {
-    if (!AI_KEY) return ctx.reply('⚠️ La discussion n’est pas encore configurée (GROQ_API_KEY manquante).', { reply_markup: keyboard(HOME) });
+    if (!MISTRAL_API_KEY) return ctx.reply('⚠️ La discussion n’est pas encore configurée (MISTRAL_API_KEY manquante).', { reply_markup: keyboard(HOME) });
     drafts.delete(id);
     chats.set(id, []);
     return ctx.reply('💬 Coucou ! Je t’écoute 😊', { reply_markup: exitChat() });
   }
-  const picker = async (page = 0) => ctx.editMessageReplyMarkup({ reply_markup: await channelKeyboard(id, d.selected, page)() }).catch(() => {});
+  const picker = async () => {
+    const { keyboards } = await channelKeyboards(id, d);
+    for (let i = 0; i < d.pickerIds.length && i < keyboards.length; i++) {
+      await bot.api.editMessageReplyMarkup(ctx.chat.id, d.pickerIds[i], { reply_markup: keyboards[i] }).catch(() => {});
+    }
+  };
 
   if (action === 'home') return ctx.reply('🏠 Menu principal', { reply_markup: mainMenu(id) });
   if (action === 'account') return sendAccount(ctx);
@@ -369,16 +381,16 @@ bot.on('callback_query:data', async (ctx) => {
     const { count } = await db.broadcast.updateMany({ where: { ownerId: value, status: 'SCHEDULED' }, data: { status: 'CANCELLED' } });
     return ctx.editMessageText(`🚫 Accès retiré. Diffusions programmées annulées : ${count}.`, { reply_markup: keyboard(HOME) });
   }
-  if (action === 'cancel') { drafts.delete(id); return ctx.editMessageText('🗑️ Annulé.', { reply_markup: keyboard(HOME) }); }
+  if (action === 'cancel') { if (d) await deletePickers(ctx.chat.id, d, ctx.callbackQuery.message?.message_id); drafts.delete(id); return ctx.editMessageText('🗑️ Annulé.', { reply_markup: keyboard(HOME) }); }
   if (action === 'toggle') {
     d.selected = d.selected.includes(value) ? d.selected.filter((x) => x !== value) : [...d.selected, value];
-    return picker(Number(pageArg) || 0);
+    return picker();
   }
-  if (action === 'page') return picker(Number(value));
   if (action === 'selectall') { d.selected = (await listChannels(id)).map((c) => c.id); return picker(); }
   if (action === 'clear') { d.selected = []; return picker(); }
   if (action === 'choose_time') {
     d.step = 'when';
+    await deletePickers(ctx.chat.id, d, ctx.callbackQuery.message?.message_id);
     return ctx.editMessageText('⏰ Quand envoyer ?', { reply_markup: whenKeyboard() });
   }
   if (action === 'now' && d?.step === 'when') {
