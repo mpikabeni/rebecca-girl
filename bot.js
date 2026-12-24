@@ -202,23 +202,65 @@ const IGNORED = new Set(['le', 'la', 'les', 'de', 'des', 'du', 'un', 'une', 'et'
 // NFKD ramène aussi les polices « stylées » (𝗙𝗶𝗹𝗺𝘀) à des lettres normales.
 const words = (text) => (String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
   .filter((w) => w.length > 1 && !/^\d+$/.test(w) && !IGNORED.has(w));
-const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
+// Tolère une petite faute : une lettre en plus, en moins ou différente (mots d'au moins 5 lettres).
+function oneTypo(a, b) {
+  if (Math.min(a.length, b.length) < 5 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return a.slice(i + 1) === b.slice(i + 1) || a.slice(i) === b.slice(i + 1) || a.slice(i + 1) === b.slice(i);
+}
+const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a))) || oneTypo(a, b);
 
-function suggestChannels(channels, fileNames) {
+function rankChannels(channels, fileNames) {
   const fileWords = words(fileNames.join(' '));
   if (!fileWords.length) return [];
   const glued = fileWords.join('');
   const list = channels.map((c) => ({ id: c.id, words: [...new Set(words(c.title))] }));
   const scored = list.map((c) => {
     // Un mot présent dans beaucoup de titres compte moins qu'un mot propre à un seul canal.
-    let score = c.words.filter((w) => fileWords.some((f) => sameWord(w, f)))
-      .reduce((sum, w) => sum + 1 / list.filter((x) => x.words.includes(w)).length, 0);
+    const found = c.words.filter((w) => fileWords.some((f) => sameWord(w, f)));
+    let score = found.reduce((sum, w) => sum + 1 / list.filter((x) => x.words.includes(w)).length, 0);
     const title = c.words.join('');
-    if (title.length >= 4 && glued.includes(title)) score += 1; // titre entier retrouvé, même collé
-    return { id: c.id, score };
+    const whole = title.length >= 4 && glued.includes(title); // titre entier retrouvé, même collé
+    if (whole) score += 1;
+    // « Proche » : titre entier, ou au moins la moitié de ses mots.
+    return { id: c.id, score, close: whole || found.length * 2 >= c.words.length };
   }).filter((c) => c.score > 0).sort((a, b) => b.score - a.score);
+  return scored;
+}
+
+function suggestChannels(channels, fileNames) {
+  const scored = rankChannels(channels, fileNames);
   // Seulement les meilleurs résultats, 3 au maximum.
   return scored.filter((c) => c.score >= scored[0].score * 0.75).slice(0, 3).map((c) => c.id);
+}
+
+// Canal à cocher d'office : son titre doit se retrouver en entier dans le nom du fichier.
+// Majuscules, accents, emojis et ponctuation (espace, _, -, .) ne comptent pas.
+const plain = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+
+// Des mots entiers seulement : le canal « Art » ne correspond pas à « start.mp4 ».
+function hasTitle(fileName, title) {
+  const parts = plain(fileName);
+  return parts.some((_, start) => {
+    let glued = '';
+    for (let k = start; k < parts.length && glued.length < title.length; k++) glued += parts[k];
+    return glued === title;
+  });
+}
+
+// Tous les fichiers partent vers tous les canaux cochés : s'ils désignent des canaux différents, on ne coche rien.
+function autoChannel(channels, fileNames) {
+  const titles = channels.map((c) => ({ id: c.id, title: plain(c.title).join('') })).filter((c) => c.title);
+  const winners = new Set();
+  for (const name of fileNames) {
+    let found = titles.filter((c) => hasTitle(name, c.title));
+    // « One Piece VF » l'emporte sur « One Piece ».
+    found = found.filter((c) => !found.some((o) => o.title !== c.title && o.title.includes(c.title)));
+    if (found.length > 1) return null;
+    if (found.length) winners.add(found[0].id);
+  }
+  return winners.size === 1 ? [...winners][0] : null;
 }
 
 // Tous les canaux d'un coup, suggestions en tête. Un clavier par tranche de 80 boutons.
@@ -253,8 +295,14 @@ function askDestination(chatId, userId, d) {
     try {
       if (drafts.get(userId) !== d || d.step !== 'channels') return;
       await deletePickers(chatId, d);
+      // Tant que la personne n'a rien coché elle-même, la sélection automatique suit les fichiers reçus.
+      if (!d.touched) {
+        const auto = autoChannel(await listChannels(userId), d.fileNames);
+        d.selected = auto ? [auto] : [];
+      }
       const { keyboards, total, suggestions } = await channelKeyboards(userId, d);
-      const hint = suggestions.length ? `\n⭐ Suggestion : ${suggestions.join(', ')}` : '';
+      const titleOf = new Map((await listChannels(userId)).map((c) => [c.id, c.title || c.id]));
+      const hint = !d.touched && d.selected.length ? `\n✅ Sélectionné d’après le nom : ${titleOf.get(d.selected[0])}` : !suggestions.length ? '' : `\n⭐ Suggestion : ${suggestions.join(', ')}`;
       const text = total ? `📡 Choisis les destinations.\n📦 Éléments reçus : ${d.messageIds.length}${hint}` : '📭 Aucun canal. Ajoute le bot comme administrateur de ton canal, puis renvoie un élément.';
       for (let i = 0; i < keyboards.length; i++) {
         const sent = await bot.api.sendMessage(chatId, i ? '📡 Suite des canaux' : text, { reply_markup: keyboards[i] });
@@ -382,6 +430,7 @@ bot.on('callback_query:data', async (ctx) => {
     return ctx.editMessageText(`🚫 Accès retiré. Diffusions programmées annulées : ${count}.`, { reply_markup: keyboard(HOME) });
   }
   if (action === 'cancel') { if (d) await deletePickers(ctx.chat.id, d, ctx.callbackQuery.message?.message_id); drafts.delete(id); return ctx.editMessageText('🗑️ Annulé.', { reply_markup: keyboard(HOME) }); }
+  if (['toggle', 'selectall', 'clear'].includes(action)) d.touched = true;
   if (action === 'toggle') {
     d.selected = d.selected.includes(value) ? d.selected.filter((x) => x !== value) : [...d.selected, value];
     return picker();
