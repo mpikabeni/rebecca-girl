@@ -10,11 +10,18 @@ if (!RENDER_EXTERNAL_URL) throw new Error('RENDER_EXTERNAL_URL est manquant.');
 
 const db = new PrismaClient();
 const bot = new Bot(BOT_TOKEN);
-// Design : tous les messages du bot en gras. Les contenus diffusés (avec « entities ») restent intacts.
+// Design : titre en gras, détails dans un encadré (repliable s'il est long). Les contenus avec « entities » restent intacts.
 const escapeHtml = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const design = (text) => {
+  const [title, ...rest] = text.split('\n');
+  const body = rest.join('\n').trim();
+  if (!body) return `<b>${escapeHtml(title)}</b>`;
+  const tag = rest.length > 8 ? '<blockquote expandable>' : '<blockquote>';
+  return `<b>${escapeHtml(title)}</b>\n${tag}${escapeHtml(body)}</blockquote>`;
+};
 bot.api.config.use((prev, method, payload, signal) => {
   if ((method === 'sendMessage' || method === 'editMessageText') && !('entities' in payload)) {
-    payload = { ...payload, text: `<b>${escapeHtml(payload.text)}</b>`, parse_mode: 'HTML' };
+    payload = { ...payload, text: design(payload.text), parse_mode: 'HTML' };
   }
   return prev(method, payload, signal);
 });
@@ -26,6 +33,7 @@ const CONCURRENCY = 15; // canaux servis en parallèle
 const GAP_MS = 40; // environ 25 messages/seconde au total, sous la limite de Telegram
 const guests = new Set(); // utilisateurs autorisés par le propriétaire
 const running = new Set(); // diffusions en cours
+const retried = new Set(); // diffusions déjà relancées
 const owner = (ctx) => Boolean(ownerId) && String(ctx.from?.id) === String(ownerId);
 const allowed = (ctx) => owner(ctx) || guests.has(String(ctx.from?.id));
 const scope = (ctx) => ({ ownerId: String(ctx.from.id) }); // chaque compte ne voit que ses diffusions
@@ -43,7 +51,7 @@ const mainMenu = (userId) => keyboard(
   [btn('💬 Discuter avec Rebecca', 'chat', 'success')],
   [btn('❓ Aide', 'help')],
 );
-const whenKeyboard = () => keyboard([btn('🚀 Envoyer maintenant', 'now', 'success')], [btn('📅 Programmer', 'schedule')], [btn('❌ Annuler', 'cancel', 'danger')]);
+const whenKeyboard = () => keyboard([btn('🚀 Envoyer maintenant', 'now', 'success')], [btn('📅 Programmer', 'schedule')], [btn('⬅️ Modifier les canaux', 'back')], [btn('❌ Annuler', 'cancel', 'danger')]);
 const waitingId = new Set(); // propriétaire en train d'ajouter un utilisateur
 
 // Discussion avec Mistral : activée par bouton, pour ne pas confondre avec un contenu à diffuser.
@@ -90,7 +98,7 @@ async function replyInChannel(post) {
   const context = target.text || target.caption;
   const prompt = context ? `Message que tu as publié dans le canal : « ${context} »\nRéponse d’un administrateur : ${post.text}` : post.text;
   const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
-  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_parameters: { message_id: post.message_id } });
+  const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: post.message_id } });
   await remember(chatId, [sent.message_id]);
 }
 
@@ -101,7 +109,7 @@ async function talk(chatId, history, text) {
     const answer = await askMistral(contents);
     history.push({ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: answer }] });
     history.splice(0, Math.max(0, history.length - 20));
-    await bot.api.sendMessage(chatId, answer.slice(0, 4000), { reply_markup: exitChat() });
+    await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_markup: exitChat() });
   } catch (e) {
     console.error('Erreur Mistral :', e.message);
     await bot.api.sendMessage(chatId, '😕 Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.', { reply_markup: exitChat() }).catch(() => {});
@@ -119,7 +127,7 @@ bot.command('start', async (ctx) => {
   waitingId.delete(String(ctx.from.id));
   chats.delete(String(ctx.from.id));
   await ctx.reply('🎉', { entities: [] }).catch(() => {});
-  await ctx.reply('✨ Bienvenue dans Rebecca 👋\n\n🎬 Envoie-moi directement un texte, une vidéo, une image, un fichier ou un autocollant, puis choisis la destination.', { reply_markup: mainMenu(ctx.from.id) });
+  await ctx.reply('✨ Rebecca · Diffusion\n📤 Envoie un texte, une vidéo, une image, un fichier ou un autocollant.\n🎯 Choisis les canaux.\n🚀 Publie maintenant ou programme.', { reply_markup: mainMenu(ctx.from.id) });
 });
 
 // Dans un canal, seuls les administrateurs peuvent publier : une réponse vient donc d'un admin.
@@ -148,7 +156,7 @@ async function replyInComments(msg, botId) {
   const context = target.text || target.caption;
   const prompt = context ? `Message auquel on répond : « ${context} »\nRéponse d’un administrateur : ${msg.text}` : msg.text;
   const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
-  await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { reply_parameters: { message_id: msg.message_id } });
+  await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: msg.message_id } });
 }
 bot.on('message:text', (ctx, next) => {
   if (ctx.chat.type !== 'supergroup') return next();
@@ -271,10 +279,14 @@ async function channelKeyboards(userId, d) {
   const rows = ordered.map((c) => {
     const on = d.selected.includes(c.id);
     const star = suggested.includes(c.id) ? '⭐ ' : '';
-    return [btn(`${on ? '✅' : '▫️'} ${star}${[...(c.title || c.id)].slice(0, 35).join('')}`, `toggle:${c.id}`, on ? 'success' : 'primary')];
+    return btn(`${on ? '✅' : '⚪'} ${star}${[...(c.title || c.id)].slice(0, 35).join('')}`, `toggle:${c.id}`, on ? 'success' : 'primary');
   });
+  const columns = ordered.every((c) => [...(c.title || c.id)].length <= 14) ? 2 : 1;
+  const grid = [];
+  for (let i = 0; i < rows.length; i += columns) grid.push(rows.slice(i, i + columns));
+  const perMessage = MAX_PER_MESSAGE / columns;
   const chunks = [];
-  for (let i = 0; i < rows.length; i += MAX_PER_MESSAGE) chunks.push(rows.slice(i, i + MAX_PER_MESSAGE));
+  for (let i = 0; i < grid.length; i += perMessage) chunks.push(grid.slice(i, i + perMessage));
   if (!chunks.length) chunks.push([]);
   const last = chunks[chunks.length - 1];
   if (all.length) last.push([btn('☑️ Tout', 'selectall'), btn('🧹 Vider', 'clear', 'danger')], [btn(`Continuer ➡️ (${d.selected.length}/${all.length})`, 'choose_time', 'success')]);
@@ -310,6 +322,13 @@ function askDestination(chatId, userId, d) {
       }
     } catch (e) { console.error('Erreur destinations :', e.message); }
   }, 1200);
+}
+
+// Noms des canaux pour les récapitulatifs (30 au maximum, pour rester lisible).
+async function channelNames(userId, ids) {
+  const titles = new Map((await listChannels(userId)).map((c) => [c.id, c.title || c.id]));
+  const names = ids.map((x) => `• ${titles.get(x) || x}`);
+  return names.slice(0, 30).join('\n') + (names.length > 30 ? `\n… et ${names.length - 30} autres` : '');
 }
 
 async function sendAccount(ctx) {
@@ -394,7 +413,7 @@ bot.on('callback_query:data', async (ctx) => {
     }
   };
 
-  if (action === 'home') return ctx.reply('🏠 Menu principal', { reply_markup: mainMenu(id) });
+  if (action === 'home') return ctx.reply('🏠 Menu principal\nQue veux-tu faire ?', { reply_markup: mainMenu(id) });
   if (action === 'account') return sendAccount(ctx);
   if (action === 'help') return ctx.reply('1️⃣ Ajoute le bot comme administrateur de ton canal.\n2️⃣ Envoie-moi ton contenu.\n3️⃣ Choisis les destinations.\n4️⃣ Envoie maintenant ou programme.', { reply_markup: keyboard(HOME) });
   if (action === 'channels') {
@@ -405,7 +424,7 @@ bot.on('callback_query:data', async (ctx) => {
   if (action === 'scheduled') {
     const rows = await db.broadcast.findMany({ where: { status: 'SCHEDULED', ...scope(ctx) }, orderBy: { scheduledAt: 'asc' }, take: 30 });
     if (!rows.length) return ctx.reply('📭 Aucune diffusion programmée.', { reply_markup: keyboard(HOME) });
-    for (const r of rows) await ctx.reply(`🕒 ${new Date(r.scheduledAt).toLocaleString('fr-FR', { timeZone: TIMEZONE })}\n📡 Canaux : ${r.channelIds.length}`, { reply_markup: keyboard([btn('❌ Annuler cette diffusion', `deletejob:${r.id}`, 'danger')]) });
+    for (const r of rows) await ctx.reply(`🕒 ${new Date(r.scheduledAt).toLocaleString('fr-FR', { timeZone: TIMEZONE })}\n📦 Éléments : ${r.messageIds.length}\n📡 Canaux (${r.channelIds.length}) :\n${await channelNames(id, r.channelIds)}`, { reply_markup: keyboard([btn('🚀 Envoyer maintenant', `sendnow:${r.id}`, 'success')], [btn('❌ Annuler cette diffusion', `deletejob:${r.id}`, 'danger')]) });
     return;
   }
   if (action === 'history') {
@@ -440,7 +459,14 @@ bot.on('callback_query:data', async (ctx) => {
   if (action === 'choose_time') {
     d.step = 'when';
     await deletePickers(ctx.chat.id, d, ctx.callbackQuery.message?.message_id);
-    return ctx.editMessageText('⏰ Quand envoyer ?', { reply_markup: whenKeyboard() });
+    return ctx.editMessageText(`⏰ Quand envoyer ?\n📦 Éléments : ${d.messageIds.length}\n📡 Canaux (${d.selected.length}) :\n${await channelNames(id, d.selected)}`, { reply_markup: whenKeyboard() });
+  }
+  if (action === 'back') {
+    if (!d || !['when', 'date'].includes(d.step)) return;
+    d.step = 'channels';
+    d.touched = true; // on garde la sélection telle quelle
+    await ctx.deleteMessage().catch(() => {});
+    return askDestination(ctx.chat.id, id, d);
   }
   if (action === 'now' && d?.step === 'when') {
     drafts.delete(id);
@@ -449,7 +475,29 @@ bot.on('callback_query:data', async (ctx) => {
   }
   if (action === 'schedule' && d?.step === 'when') {
     d.step = 'date';
-    return ctx.editMessageText('📅 Envoie la date et l’heure : JJ/MM/AAAA HH:MM (heure de Brazzaville). Exemple : 28/12/2026 18:30', { reply_markup: keyboard([btn('❌ Annuler', 'cancel', 'danger')]) });
+    return ctx.editMessageText('📅 Envoie la date et l’heure : JJ/MM/AAAA HH:MM (heure de Brazzaville). Exemple : 28/12/2026 18:30', { reply_markup: keyboard([btn('⬅️ Modifier les canaux', 'back')], [btn('❌ Annuler', 'cancel', 'danger')]) });
+  }
+  if (action === 'retry') {
+    if (retried.has(value)) return;
+    retried.add(value); // un double appui ne doit pas publier deux fois
+    const row = await db.broadcast.findUnique({ where: { id: value } });
+    const failed = row?.ownerId === id ? (row.results || []).filter((r) => !r.ok).map((r) => r.channelId) : [];
+    await ctx.editMessageReplyMarkup({ reply_markup: keyboard([btn('🗑️ Supprimer des canaux', `askdel:${value}`, 'danger')], HOME) }).catch(() => {});
+    if (!failed.length) return;
+    return createAndPublish({ sourceChat: row.sourceChat, messageIds: row.messageIds, selected: failed }, id, null);
+  }
+  if (action === 'askdel') return ctx.reply('⚠️ Supprimer cette diffusion de tous les canaux ? C’est définitif.', { reply_markup: keyboard([btn('Oui, supprimer', `del:${value}`, 'danger'), btn('Non', 'home', 'success')]) });
+  if (action === 'del') {
+    await ctx.editMessageText('⏳ Suppression en cours…').catch(() => {});
+    // Sans « await » : une longue suppression ne doit pas bloquer le webhook.
+    deleteBroadcast(value, id).catch((e) => console.error('Suppression impossible :', e.message));
+    return;
+  }
+  if (action === 'sendnow') {
+    const row = await db.broadcast.findUnique({ where: { id: value } });
+    if (row?.status !== 'SCHEDULED' || row.ownerId !== id) return ctx.editMessageText('⚠️ Cette diffusion n’est plus en attente.', { reply_markup: keyboard(HOME) });
+    launch(row.id); // la réservation dans publish() empêche un double envoi
+    return ctx.editMessageText('🚀 Diffusion lancée. Je t’enverrai le résultat.');
   }
   if (action === 'deletejob') {
     const row = await db.broadcast.findUnique({ where: { id: value } });
@@ -486,13 +534,14 @@ async function send(weight, call) {
   }
 }
 
-async function copyToChannel(row, channelId) {
+async function copyToChannel(row, channelId, posted) {
   // copyMessages exige des identifiants croissants ; il envoie jusqu'à 100 messages d'un coup et garde les albums.
   const ids = [...row.messageIds].sort((x, y) => x - y);
   const copyGroup = async (group) => {
     for (let i = 0; i < group.length; i += 100) {
       const part = group.slice(i, i + 100);
       const sent = await send(part.length, () => bot.api.copyMessages(channelId, row.sourceChat, part));
+      posted.push(...sent.map((x) => x.message_id));
       await remember(channelId, sent.map((x) => x.message_id));
       if (sent.length < part.length) throw new Error(`${part.length - sent.length} message(s) non copié(s)`);
     }
@@ -500,11 +549,11 @@ async function copyToChannel(row, channelId) {
   const k = row.caption ? ids.indexOf(row.captionId) : -1;
   if (row.caption && k === -1) {
     // Aucun média pour porter la légende : elle est envoyée comme texte avant le contenu.
-    await send(1, () => bot.api.sendMessage(channelId, row.caption, { entities: row.captionEntities || [] }));
+    posted.push((await send(1, () => bot.api.sendMessage(channelId, row.caption, { entities: row.captionEntities || [] }))).message_id);
   }
   if (k === -1) return copyGroup(ids);
   await copyGroup(ids.slice(0, k));
-  await send(1, () => bot.api.copyMessage(channelId, row.sourceChat, ids[k], { caption: row.caption, caption_entities: row.captionEntities || [] }));
+  posted.push((await send(1, () => bot.api.copyMessage(channelId, row.sourceChat, ids[k], { caption: row.caption, caption_entities: row.captionEntities || [] }))).message_id);
   await copyGroup(ids.slice(k + 1));
 }
 
@@ -523,7 +572,7 @@ async function publish(broadcastId) {
   const bar = () => {
     const pct = Math.round((done / row.channelIds.length) * 100) || 0;
     const full = Math.floor(pct / 10);
-    return `🚀 Diffusion en cours…\n${'🟩'.repeat(full)}${'⬜'.repeat(10 - full)} ${pct}%\n📡 ${done}/${row.channelIds.length} canaux`;
+    return `🚀 Diffusion en cours…\n${'▰'.repeat(full)}${'▱'.repeat(10 - full)} ${pct}%\n📡 ${done}/${row.channelIds.length} canaux`;
   };
   // L'affichage ne doit jamais bloquer ni faire échouer la diffusion.
   const progress = await bot.api.sendMessage(row.ownerId, bar()).catch(() => null);
@@ -535,11 +584,12 @@ async function publish(broadcastId) {
       const i = next++;
       const channelId = row.channelIds[i];
       const title = titles.get(channelId) || channelId;
+      const posted = [];
       try {
-        await copyToChannel(row, channelId);
-        results[i] = { channelId, title, ok: true };
+        await copyToChannel(row, channelId, posted);
+        results[i] = { channelId, title, ok: true, posted };
       } catch (error) {
-        results[i] = { channelId, title, ok: false, error: error.description || error.message };
+        results[i] = { channelId, title, ok: false, posted, error: error.description || error.message };
       }
       done++;
     }
@@ -553,6 +603,36 @@ async function publish(broadcastId) {
   const summary = results.map((r) => `${r.ok ? '✅' : '❌'} ${r.title}${r.error ? ` : ${r.error}` : ''}`).join('\n');
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   await sendLong(row.ownerId, `📊 Résultat de Rebecca : ${successes}/${results.length} canaux en ${seconds} s\n${summary}`);
+  const failures = results.length - successes;
+  const actions = [];
+  if (failures) actions.push([btn('🔁 Réessayer les échecs', `retry:${row.id}`, 'success')]);
+  if (results.some((r) => r.posted.length)) actions.push([btn('🗑️ Supprimer des canaux', `askdel:${row.id}`, 'danger')]);
+  const note = failures ? `⚠️ Échecs : ${failures}. Corrige le problème (droit de publier, par exemple), puis réessaie.` : '👇 Actions sur cette diffusion';
+  await bot.api.sendMessage(row.ownerId, note, { reply_markup: keyboard(...actions, HOME) });
+}
+
+async function deleteBroadcast(broadcastId, userId) {
+  const row = await db.broadcast.findUnique({ where: { id: broadcastId } });
+  if (row?.ownerId !== userId) return;
+  const permitted = new Set((await listChannels(userId)).map((c) => c.id));
+  let done = 0;
+  let failed = 0;
+  const results = [];
+  for (const r of row.results || []) {
+    if (!r.posted?.length) { results.push(r); continue; }
+    try {
+      if (!permitted.has(r.channelId)) throw new Error('canal retiré');
+      for (let i = 0; i < r.posted.length; i += 100) await send(1, () => bot.api.deleteMessages(r.channelId, r.posted.slice(i, i + 100)));
+      results.push({ ...r, posted: [] });
+      done++;
+    } catch (e) {
+      console.error('Suppression impossible :', r.title, e.description || e.message);
+      results.push(r);
+      failed++;
+    }
+  }
+  await db.broadcast.update({ where: { id: row.id }, data: { results } });
+  await bot.api.sendMessage(userId, `🗑️ Suppression demandée dans ${done} canal(aux). Échecs : ${failed}.\n👀 Vérifie dans les canaux : Telegram peut garder les messages de plus de 48 h.`, { reply_markup: keyboard(HOME) });
 }
 
 let ticking = false;
