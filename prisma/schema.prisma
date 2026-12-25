@@ -56,3 +56,14 @@ model BotPost {
   key       String   @id
   createdAt DateTime @default(now())
 }
+
+model Film {
+  key    String @id
+  chatId String
+  label  String
+}
+
+model SourceLabel {
+  key   String @id
+  label String
+}
