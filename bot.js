@@ -148,7 +148,20 @@ async function addFilm(chatId, messageId, label) {
   await db.$executeRaw`INSERT INTO "Film" ("key", "chatId", "label") VALUES (${`${chatId}:${messageId}`}, ${String(chatId)}, ${label}) ON CONFLICT ("key") DO UPDATE SET "label" = ${label}`;
 }
 
-async function findFilms(userId, query) {
+// Titre « propre » : sans extension, année, qualité ni langue.
+const NOISE = /^(mp4|mkv|avi|mov|webm|480p|720p|1080p|2160p|4k|hd|fhd|uhd|vf|vff|vfq|vo|vostfr|french|truefrench|multi|webrip|bluray|hdrip|x264|x265|(19|20)\d\d)$/;
+const cleanTitle = (text) => plain(text).filter((w) => !NOISE.test(w));
+// Titre écrit seul : identique au nom du fichier ou à une ligne de la légende, ou au moins ses deux premiers mots.
+function sameTitle(label, query) {
+  const wanted = cleanTitle(query).join(' ');
+  if (!wanted) return false;
+  return label.split(/ · |\n/).some((part) => {
+    const title = cleanTitle(part).join(' ');
+    return title === wanted || (wanted.includes(' ') && wanted.length >= 6 && title.startsWith(`${wanted} `));
+  });
+}
+
+async function findFilms(userId, query, exact = false) {
   await catalog();
   const wanted = plain(query);
   if (!wanted.length) return [];
@@ -157,8 +170,9 @@ async function findFilms(userId, query) {
     const films = await db.$queryRaw`SELECT "key", "label" FROM "Film" WHERE "chatId" = ${channel.id}`;
     for (const f of films) {
       const have = plain(f.label);
+      if (exact && !sameTitle(f.label, query)) continue;
       // Tous les mots demandés doivent être présents (petite faute tolérée ; les numéros doivent être exacts).
-      if (!wanted.every((w) => have.some((h) => (/^\d+$/.test(w) ? h === w : sameWord(w, h))))) continue;
+      if (!exact && !wanted.every((w) => have.some((h) => (/^\d+$/.test(w) ? h === w : sameWord(w, h))))) continue;
       const messageId = f.key.split(':')[1];
       const username = channel.username?.replace('@', '');
       found.push({ label: f.label, url: username ? `https://t.me/${username}/${messageId}` : `https://t.me/c/${channel.id.replace(/^-100/, '')}/${messageId}` });
@@ -197,11 +211,25 @@ async function handleRequest(msg, title) {
   return reply('📨 Ta demande est transmise à l’admin.');
 }
 
+async function replyWithTitle(msg, title) {
+  const holder = await groupHolder(msg.chat.id);
+  if (!holder) return;
+  const films = await findFilms(holder, title, true);
+  if (films.length) await bot.api.sendMessage(msg.chat.id, '✅ Disponible, voici le lien :', { reply_parameters: { message_id: msg.message_id }, reply_markup: filmButtons(films) });
+}
+
 // Demandes dans les groupes : /demande, /film, #demande ou « je cherche … »
 bot.on('message:text', (ctx, next) => {
   if (!['group', 'supergroup'].includes(ctx.chat.type)) return next();
   const match = ctx.message.text.match(/^(?:\/(?:demande|film)(?:@(\w+))?|#demande|je cherche)(?![\p{L}\p{N}_])[\s:]*([\s\S]*)$/iu);
-  if (!match || (match[1] && match[1].toLowerCase() !== ctx.me.username.toLowerCase())) return next();
+  if (!match) {
+    const text = ctx.message.text.trim();
+    if (ctx.message.reply_to_message || text.startsWith('/') || text.length > 100) return next();
+    // Simple titre : réponse seulement si le film existe, sinon silence.
+    replyWithTitle(ctx.message, text).catch((e) => console.error('Recherche impossible :', e.message));
+    return next();
+  }
+  if (match[1] && match[1].toLowerCase() !== ctx.me.username.toLowerCase()) return next();
   handleRequest(ctx.message, match[2].trim().slice(0, 100)).catch((e) => console.error('Demande impossible :', e.message));
 });
 
