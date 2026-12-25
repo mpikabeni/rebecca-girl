@@ -131,6 +131,9 @@ bot.command('start', async (ctx) => {
   await ctx.reply('✨ Rebecca · Diffusion\n📤 Envoie un texte, une vidéo, une image, un fichier ou un autocollant.\n🎯 Choisis les canaux.\n🚀 Publie maintenant ou programme.', { reply_markup: mainMenu(ctx.from.id) });
 });
 
+// Mots d'un texte, sans accents ni ponctuation. Défini avant les listes qui l'utilisent au démarrage.
+const plain = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+
 // ───── Catalogue des films et demandes dans les groupes ─────
 // Telegram ne laisse pas un bot lire l'historique d'un canal : le catalogue se remplit au fil des publications.
 const ensureCatalog = async () => {
@@ -424,7 +427,6 @@ function suggestChannels(channels, fileNames) {
 
 // Canal à cocher d'office : son titre doit se retrouver en entier dans le nom du fichier.
 // Majuscules, accents, emojis et ponctuation (espace, _, -, .) ne comptent pas.
-const plain = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
 
 // Des mots entiers seulement : le canal « Art » ne correspond pas à « start.mp4 ».
 function hasTitle(fileName, title) {
