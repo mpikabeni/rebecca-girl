@@ -161,7 +161,7 @@ function sameTitle(label, query) {
   });
 }
 
-async function findFilms(userId, query, exact = false) {
+async function findFilms(userId, query, exact = false, limit = 5) {
   await catalog();
   const wanted = plain(query);
   if (!wanted.length) return [];
@@ -178,7 +178,18 @@ async function findFilms(userId, query, exact = false) {
       found.push({ label: f.label, url: username ? `https://t.me/${username}/${messageId}` : `https://t.me/c/${channel.id.replace(/^-100/, '')}/${messageId}` });
     }
   }
-  return found.slice(0, 5);
+  return found.slice(0, limit);
+}
+// Au moins un mot important du message existe dans le catalogue ; les meilleurs résultats d'abord.
+const SMALL_WORDS = new Set('le la les un une des du de et en au aux pour avec sur dans film films serie série saison episode épisode the of and je tu il on vous nous est pas que qui'.split(' ').flatMap((w) => plain(w)));
+async function findByWord(userId, query) {
+  const wanted = plain(query).filter((w) => w.length >= 3 && !SMALL_WORDS.has(w) && !CHAT_WORDS.has(w) && !NOISE.test(w));
+  if (!wanted.length) return [];
+  const scored = new Map();
+  for (const word of wanted) {
+    for (const film of await findFilms(userId, word, false, Infinity)) scored.set(film.url, { ...film, score: (scored.get(film.url)?.score || 0) + 1 });
+  }
+  return [...scored.values()].sort((a, b) => b.score - a.score).slice(0, 5);
 }
 const filmButtons = (films) => keyboard(...films.map((f) => [{ text: `🎬 ${[...f.label].slice(0, 45).join('')}`, url: f.url }]));
 
@@ -193,10 +204,11 @@ async function handleRequest(msg, title, ordinary = false) {
   const chatId = String(msg.chat.id);
   const reply = (text, extra = {}) => bot.api.sendMessage(chatId, text, { reply_parameters: { message_id: msg.message_id }, ...extra });
   const holder = await groupHolder(chatId);
-  if (!holder) return;
+  if (!holder) return console.log('Groupe ignoré : aucun administrateur du groupe n’a accès à Rebecca.');
   if (!title) return reply('🎬 Écris le titre après la commande.\nExemple : /demande One Piece');
-  let films = await findFilms(holder, title, ordinary);
-  if (ordinary && !films.length && plain(title).length > 1) films = await findFilms(holder, title);
+  let films = await findFilms(holder, title);
+  if (!films.length && ordinary) films = await findByWord(holder, title);
+  console.log(`Groupe : « ${title} » → ${films.length} résultat(s).`);
   if (films.length) return reply('✅ Déjà disponible, voici le lien :', { reply_markup: filmButtons(films) });
   // Les discussions des admins ne deviennent pas des demandes.
   if (ordinary && (msg.sender_chat || msg.from?.is_bot || ['creator', 'administrator'].includes((await bot.api.getChatMember(chatId, msg.from.id)).status))) return;
@@ -272,7 +284,10 @@ bot.command('catalogue', async (ctx) => {
   const id = String(ctx.from.id);
   if (indexing.delete(id)) return ctx.reply('✅ Catalogue fermé.');
   indexing.add(id);
-  return ctx.reply('📚 Mode catalogue\nTransfère-moi les films déjà publiés dans tes canaux.\nEnvoie /catalogue à nouveau pour terminer.');
+  await catalog();
+  const mine = new Set((await listChannels(id)).map((c) => c.id));
+  const total = (await db.$queryRaw`SELECT "chatId" FROM "Film"`).filter((f) => mine.has(f.chatId)).length;
+  return ctx.reply(`📚 Mode catalogue\n🎬 Films connus : ${total}\nTransfère-moi les films déjà publiés dans tes canaux.\nEnvoie /catalogue à nouveau pour terminer.`);
 });
 bot.on('message', async (ctx, next) => {
   const id = String(ctx.from?.id);
