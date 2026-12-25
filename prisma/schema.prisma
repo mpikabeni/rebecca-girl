@@ -57,6 +57,7 @@ model BotPost {
   createdAt DateTime @default(now())
 }
 
+// Catalogue des films (tables aussi créées par bot.js : ne pas les retirer d'ici, sinon le build les supprime).
 model Film {
   key    String @id
   chatId String
