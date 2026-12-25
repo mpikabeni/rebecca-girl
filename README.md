@@ -49,5 +49,5 @@ Un invité peut diffuser uniquement vers les canaux qu'il a lui-même ajoutés, 
 ## Utilisation actuelle
 Plus de commandes à part /start : envoie un contenu (texte, média, fichier, autocollant), choisis les canaux avec les boutons, puis envoie ou programme. La gestion des utilisateurs se fait par boutons. Les instructions par commandes ci-dessus sont obsolètes.
 
-## Discussion (Gemini)
-Dans Render, ajoute `GEMINI_API_KEY`. Variable facultative : `GEMINI_MODEL` (défaut `gemini-3.8-flash`).
+## Discussion (Groq)
+Dans Render, ajoute `GROQ_API_KEY`. Variable facultative : `GROQ_MODEL` (défaut `openai/gpt-oss-120b`).

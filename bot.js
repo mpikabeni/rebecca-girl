@@ -54,18 +54,18 @@ const mainMenu = (userId) => keyboard(
 const whenKeyboard = () => keyboard([btn('🚀 Envoyer maintenant', 'now', 'success')], [btn('📅 Programmer', 'schedule')], [btn('⬅️ Modifier les canaux', 'back')], [btn('❌ Annuler', 'cancel', 'danger')]);
 const waitingId = new Set(); // propriétaire en train d'ajouter un utilisateur
 
-// Discussion avec Mistral : activée par bouton, pour ne pas confondre avec un contenu à diffuser.
-const { MISTRAL_API_KEY, MISTRAL_MODEL = 'mistral-small-latest' } = process.env;
+// Discussion avec Groq : activée par bouton, pour ne pas confondre avec un contenu à diffuser.
+const { GROQ_API_KEY, GROQ_MODEL = 'openai/gpt-oss-120b' } = process.env;
 const chats = new Map(); // identifiant -> historique (effacé au redémarrage)
 const PERSONA = 'Tu es Rebecca, l’assistante de ce bot Telegram. Réponds dans la langue de la personne, avec un ton chaleureux, naturel et humain : phrases courtes et terminées, quelques emojis, sans Markdown. Si on te demande sincèrement si tu es humaine, dis honnêtement que tu es une IA.';
 const exitChat = () => keyboard([btn('🚪 Quitter la discussion', 'home', 'danger')]);
 
-async function askMistral(contents) {
+async function askAI(contents) {
   const messages = [{ role: 'system', content: PERSONA }, ...contents.map((c) => ({ role: c.role === 'model' ? 'assistant' : 'user', content: c.parts.map((p) => p.text).join('') }))];
-  const res = await fetch('https://api.mistral.ai/v1/chat/completions', {
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${MISTRAL_API_KEY}` },
-    body: JSON.stringify({ model: MISTRAL_MODEL, messages }),
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${GROQ_API_KEY}` },
+    body: JSON.stringify({ model: GROQ_MODEL, messages }),
     signal: AbortSignal.timeout(45000),
   });
   const data = await res.json();
@@ -97,7 +97,7 @@ async function replyInChannel(post) {
   if (!channel || (holder && holder !== String(ownerId) && !guests.has(holder))) return console.log('Canal : réponse ignorée, canal non enregistré ou accès retiré.');
   const context = target.text || target.caption;
   const prompt = context ? `Message que tu as publié dans le canal : « ${context} »\nRéponse d’un administrateur : ${post.text}` : post.text;
-  const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
+  const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
   const sent = await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: post.message_id } });
   await remember(chatId, [sent.message_id]);
 }
@@ -106,12 +106,12 @@ async function talk(chatId, history, text) {
   await bot.api.sendChatAction(chatId, 'typing').catch(() => {});
   const contents = [...history, { role: 'user', parts: [{ text }] }];
   try {
-    const answer = await askMistral(contents);
+    const answer = await askAI(contents);
     history.push({ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: answer }] });
     history.splice(0, Math.max(0, history.length - 20));
     await bot.api.sendMessage(chatId, answer.slice(0, 4000), { entities: [], reply_markup: exitChat() });
   } catch (e) {
-    console.error('Erreur Mistral :', e.message);
+    console.error('Erreur Groq :', e.message);
     await bot.api.sendMessage(chatId, '😕 Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.', { reply_markup: exitChat() }).catch(() => {});
   }
 }
@@ -126,15 +126,131 @@ bot.command('start', async (ctx) => {
   if (!allowed(ctx)) return ctx.reply(`🔒 Rebecca est un bot privé de diffusion. Ton identifiant : ${ctx.from.id}`);
   waitingId.delete(String(ctx.from.id));
   chats.delete(String(ctx.from.id));
+  indexing.delete(String(ctx.from.id));
   await ctx.reply('🎉', { entities: [] }).catch(() => {});
   await ctx.reply('✨ Rebecca · Diffusion\n📤 Envoie un texte, une vidéo, une image, un fichier ou un autocollant.\n🎯 Choisis les canaux.\n🚀 Publie maintenant ou programme.', { reply_markup: mainMenu(ctx.from.id) });
+});
+
+// ───── Catalogue des films et demandes dans les groupes ─────
+// Telegram ne laisse pas un bot lire l'historique d'un canal : le catalogue se remplit au fil des publications.
+const ensureCatalog = async () => {
+  await db.$executeRaw`CREATE TABLE IF NOT EXISTS "Film" ("key" TEXT PRIMARY KEY, "chatId" TEXT NOT NULL, "label" TEXT NOT NULL)`;
+  await db.$executeRaw`CREATE TABLE IF NOT EXISTS "SourceLabel" ("key" TEXT PRIMARY KEY, "label" TEXT NOT NULL)`;
+};
+let catalogReady;
+const catalog = () => (catalogReady ||= ensureCatalog().catch((e) => { catalogReady = null; throw e; }));
+const media = (m) => m.video || m.document || m.animation || m.audio || m.photo;
+const labelOf = (m) => [(m.video || m.document || m.animation || m.audio)?.file_name, m.caption].filter(Boolean).join(' · ').slice(0, 300);
+
+async function addFilm(chatId, messageId, label) {
+  if (!label) return;
+  await catalog();
+  await db.$executeRaw`INSERT INTO "Film" ("key", "chatId", "label") VALUES (${`${chatId}:${messageId}`}, ${String(chatId)}, ${label}) ON CONFLICT ("key") DO UPDATE SET "label" = ${label}`;
+}
+
+async function findFilms(userId, query) {
+  await catalog();
+  const wanted = plain(query);
+  if (!wanted.length) return [];
+  const found = [];
+  for (const channel of await listChannels(userId)) {
+    const films = await db.$queryRaw`SELECT "key", "label" FROM "Film" WHERE "chatId" = ${channel.id}`;
+    for (const f of films) {
+      const have = plain(f.label);
+      // Tous les mots demandés doivent être présents (petite faute tolérée ; les numéros doivent être exacts).
+      if (!wanted.every((w) => have.some((h) => (/^\d+$/.test(w) ? h === w : sameWord(w, h))))) continue;
+      const messageId = f.key.split(':')[1];
+      const username = channel.username?.replace('@', '');
+      found.push({ label: f.label, url: username ? `https://t.me/${username}/${messageId}` : `https://t.me/c/${channel.id.replace(/^-100/, '')}/${messageId}` });
+    }
+  }
+  return found.slice(0, 5);
+}
+const filmButtons = (films) => keyboard(...films.map((f) => [{ text: `🎬 ${[...f.label].slice(0, 45).join('')}`, url: f.url }]));
+
+// L'admin responsable d'un groupe : un administrateur du groupe qui a accès à Rebecca (toi en priorité).
+async function groupHolder(chatId) {
+  const ids = (await bot.api.getChatAdministrators(chatId)).map((m) => String(m.user.id));
+  return ids.includes(String(ownerId)) ? String(ownerId) : ids.find((x) => guests.has(x));
+}
+
+const lastRequest = new Map();
+async function handleRequest(msg, title) {
+  const chatId = String(msg.chat.id);
+  const reply = (text, extra = {}) => bot.api.sendMessage(chatId, text, { reply_parameters: { message_id: msg.message_id }, ...extra });
+  const holder = await groupHolder(chatId);
+  if (!holder) return;
+  if (!title) return reply('🎬 Écris le titre après la commande.\nExemple : /demande One Piece');
+  const films = await findFilms(holder, title);
+  if (films.length) return reply('✅ Déjà disponible, voici le lien :', { reply_markup: filmButtons(films) });
+  const user = `${chatId}:${msg.from?.id}`;
+  if (Date.now() - (lastRequest.get(user) || 0) < 30000) return reply('⏳ Attends un peu avant une nouvelle demande.');
+  const who = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name || 'Un membre';
+  const ref = `${chatId}:${msg.message_id}`;
+  try {
+    await bot.api.sendMessage(holder, `📩 Nouvelle demande\n👤 ${who}\n👥 ${msg.chat.title}\n🎬 Titre : ${title}`, { reply_markup: keyboard([btn('🔎 Envoyer le lien', `req:send:${ref}`, 'success')], [btn('❌ Indisponible', `req:no:${ref}`, 'danger')]) });
+  } catch (e) {
+    console.error('Demande non transmise :', e.message);
+    return reply('😕 Je n’ai pas pu joindre l’admin.');
+  }
+  lastRequest.set(user, Date.now());
+  return reply('📨 Ta demande est transmise à l’admin.');
+}
+
+// Demandes dans les groupes : /demande, /film, #demande ou « je cherche … »
+bot.on('message:text', (ctx, next) => {
+  if (!['group', 'supergroup'].includes(ctx.chat.type)) return next();
+  const match = ctx.message.text.match(/^(?:\/(?:demande|film)(?:@(\w+))?|#demande|je cherche)(?![\p{L}\p{N}_])[\s:]*([\s\S]*)$/iu);
+  if (!match || (match[1] && match[1].toLowerCase() !== ctx.me.username.toLowerCase())) return next();
+  handleRequest(ctx.message, match[2].trim().slice(0, 100)).catch((e) => console.error('Demande impossible :', e.message));
+});
+
+bot.callbackQuery(/^req:(send|no):(-?\d+):(\d+)$/, async (ctx) => {
+  const [, action, chatId, messageId] = ctx.match;
+  const userId = String(ctx.from.id);
+  const title = ctx.callbackQuery.message?.text?.split('🎬 Titre : ')[1]?.trim();
+  if (!title || (await groupHolder(chatId)) !== userId) return ctx.answerCallbackQuery('Demande expirée.');
+  const films = action === 'send' ? await findFilms(userId, title) : [];
+  if (action === 'send' && !films.length) return ctx.answerCallbackQuery({ text: 'Pas encore dans le catalogue. Publie le film, puis réessaie.', show_alert: true });
+  await bot.api.sendMessage(chatId, films.length ? `✅ « ${title} » est disponible :` : `❌ « ${title} » n’est pas disponible pour le moment.`, { reply_parameters: { message_id: Number(messageId), allow_sending_without_reply: true }, ...(films.length && { reply_markup: filmButtons(films) }) });
+  await ctx.answerCallbackQuery('Réponse envoyée dans le groupe.');
+  await ctx.editMessageReplyMarkup().catch(() => {});
+});
+
+// Anciens films : /catalogue, puis transférer les messages du canal au bot.
+const indexing = new Set();
+bot.command('catalogue', async (ctx) => {
+  if (ctx.chat.type !== 'private' || !allowed(ctx)) return;
+  const id = String(ctx.from.id);
+  if (indexing.delete(id)) return ctx.reply('✅ Catalogue fermé.');
+  indexing.add(id);
+  return ctx.reply('📚 Mode catalogue\nTransfère-moi les films déjà publiés dans tes canaux.\nEnvoie /catalogue à nouveau pour terminer.');
+});
+bot.on('message', async (ctx, next) => {
+  const id = String(ctx.from?.id);
+  if (ctx.chat.type !== 'private' || !indexing.has(id)) return next();
+  const msg = ctx.message;
+  const origin = msg.forward_origin;
+  const mine = origin?.type === 'channel' && (await listChannels(id)).some((c) => c.id === String(origin.chat.id));
+  if (!mine || !labelOf(msg)) return ctx.reply('⚠️ Non ajouté : transfère un message de tes canaux avec un nom de fichier ou une légende.\nPour terminer : /catalogue');
+  await addFilm(origin.chat.id, origin.message_id, labelOf(msg));
+  return ctx.reply(`📚 Ajouté : ${labelOf(msg)}`);
+});
+
+// Toute nouvelle publication dans un canal enregistré entre au catalogue.
+bot.on('channel_post', async (ctx, next) => {
+  const post = ctx.channelPost;
+  if (media(post) && (await db.channel.findUnique({ where: { id: String(post.chat.id) } }))) {
+    await addFilm(post.chat.id, post.message_id, labelOf(post)).catch((e) => console.error('Catalogue :', e.message));
+  }
+  await next();
 });
 
 // Dans un canal, seuls les administrateurs peuvent publier : une réponse vient donc d'un admin.
 bot.on('channel_post:text', (ctx) => {
   if (!ctx.channelPost.reply_to_message) return;
   console.log('Canal : réponse reçue.');
-  if (!MISTRAL_API_KEY) return console.log('Canal : MISTRAL_API_KEY manquante dans Render.');
+  if (!GROQ_API_KEY) return console.log('Canal : GROQ_API_KEY manquante dans Render.');
   replyInChannel(ctx.channelPost).catch((e) => console.error('Réponse canal impossible :', e.message));
 });
 
@@ -155,12 +271,12 @@ async function replyInComments(msg, botId) {
   }
   const context = target.text || target.caption;
   const prompt = context ? `Message auquel on répond : « ${context} »\nRéponse d’un administrateur : ${msg.text}` : msg.text;
-  const answer = await askMistral([{ role: 'user', parts: [{ text: prompt }] }]);
+  const answer = await askAI([{ role: 'user', parts: [{ text: prompt }] }]);
   await bot.api.sendMessage(msg.chat.id, answer.slice(0, 4000), { entities: [], reply_parameters: { message_id: msg.message_id } });
 }
 bot.on('message:text', (ctx, next) => {
   if (ctx.chat.type !== 'supergroup') return next();
-  if (!ctx.message.reply_to_message || !MISTRAL_API_KEY) return;
+  if (!ctx.message.reply_to_message || !GROQ_API_KEY) return;
   replyInComments(ctx.message, ctx.me.id).catch((e) => console.error('Réponse commentaire impossible :', e.message));
 });
 
@@ -357,7 +473,7 @@ bot.on('message', async (ctx) => {
   }
 
   if (chats.has(id)) {
-    // Sans « await » : la réponse de Mistral ne doit pas bloquer le webhook.
+    // Sans « await » : la réponse de Groq ne doit pas bloquer le webhook.
     if (msg.text) { talk(ctx.chat.id, chats.get(id), msg.text); return; }
     chats.delete(id); // un média ou un autocollant repasse en mode diffusion
   }
@@ -384,6 +500,10 @@ bot.on('message', async (ctx) => {
   }
   d.step = 'channels';
   d.messageIds.push(msg.message_id);
+  if (media(msg) && labelOf(msg)) {
+    const key = `${ctx.chat.id}:${msg.message_id}`;
+    await catalog().then(() => db.$executeRaw`INSERT INTO "SourceLabel" ("key", "label") VALUES (${key}, ${labelOf(msg)}) ON CONFLICT ("key") DO NOTHING`).catch((e) => console.error('Catalogue :', e.message));
+  }
   // Nom du fichier, ou à défaut la légende (les photos n'ont pas de nom).
   const fileName = (msg.document || msg.video || msg.audio || msg.animation)?.file_name || msg.audio?.title || msg.caption;
   if (fileName) d.fileNames.push(fileName);
@@ -401,7 +521,7 @@ bot.on('callback_query:data', async (ctx) => {
   waitingId.delete(id);
   if (action !== 'chat') chats.delete(id);
   if (action === 'chat') {
-    if (!MISTRAL_API_KEY) return ctx.reply('⚠️ La discussion n’est pas encore configurée (MISTRAL_API_KEY manquante).', { reply_markup: keyboard(HOME) });
+    if (!GROQ_API_KEY) return ctx.reply('⚠️ La discussion n’est pas encore configurée (GROQ_API_KEY manquante).', { reply_markup: keyboard(HOME) });
     drafts.delete(id);
     chats.set(id, []);
     return ctx.reply('💬 Coucou ! Je t’écoute 😊', { reply_markup: exitChat() });
@@ -588,6 +708,13 @@ async function publish(broadcastId) {
       try {
         await copyToChannel(row, channelId, posted);
         results[i] = { channelId, title, ok: true, posted };
+        const sourceIds = [...row.messageIds].sort((a, b) => a - b);
+        for (let k = 0; k < posted.length && k < sourceIds.length; k++) {
+          await catalog().then(async () => {
+            const [source] = await db.$queryRaw`SELECT "label" FROM "SourceLabel" WHERE "key" = ${`${row.sourceChat}:${sourceIds[k]}`}`;
+            await addFilm(channelId, posted[k], [source?.label, row.caption].filter(Boolean).join(' · ').slice(0, 300));
+          }).catch((e) => console.error('Catalogue :', e.message));
+        }
       } catch (error) {
         results[i] = { channelId, title, ok: false, posted, error: error.description || error.message };
       }
@@ -623,6 +750,7 @@ async function deleteBroadcast(broadcastId, userId) {
     try {
       if (!permitted.has(r.channelId)) throw new Error('canal retiré');
       for (let i = 0; i < r.posted.length; i += 100) await send(1, () => bot.api.deleteMessages(r.channelId, r.posted.slice(i, i + 100)));
+      for (const m of r.posted) await catalog().then(() => db.$executeRaw`DELETE FROM "Film" WHERE "key" = ${`${r.channelId}:${m}`}`);
       results.push({ ...r, posted: [] });
       done++;
     } catch (e) {
